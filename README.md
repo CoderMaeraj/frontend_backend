@@ -56,7 +56,7 @@ Run all npm commands from inside the `frontend` directory.
 # MentorConnect – Backend
 
 Flask + Flask-SQLAlchemy. The full database is defined in `backend/models.py`.
-Only the authentication API is implemented so far; the dashboards still show dummy data from `frontend/src/mock/db.js`.
+Every frontend page gets its data from this backend.
 
 ### Setup (from the `backend` directory)
 
@@ -86,11 +86,10 @@ Students and mentors register from the signup page.
 `PROFILE_COMPLETION_THRESHOLD` (default 80%). Until then the frontend only opens the profile page,
 and backend routes protected with `@roles_required(...)` return 403.
 
-### Student, Mentor and Admin (mentor approval) APIs
+### Student, Mentor, Admin and Public APIs
 
-Documented in [`backend/API.md`](backend/API.md). The frontend always uses the real backend for these
+Documented in [`backend/API.md`](backend/API.md). The frontend always uses the real backend
 (start the backend before the frontend; set `VITE_API_BASE_URL` if it is not on `http://localhost:5000/api`).
-Only resources, the landing page and the other admin pages still show dummy data.
 
 Flow: students and mentors sign up and complete their profile → the admin approves the mentor on
 **Mentor Approvals** → students find the mentor and send a request → the mentor accepts or declines it.
@@ -98,4 +97,4 @@ Pending mentors only see their profile, availability and settings until they are
 
 Existing databases get the new columns automatically on start-up (`flask --app app migrate` does the same by hand).
 
-Tests (no running server needed): `pytest tests/test_student_mentor_api.py -v`
+Tests (no running server needed): `pytest tests/test_student_mentor_api.py tests/test_admin_api.py -v`

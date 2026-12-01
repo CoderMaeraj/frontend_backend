@@ -21,7 +21,7 @@ import { computed } from 'vue'
 const props = defineProps({ labels: Array, series: Array })
 const W = 600
 const H = 200
-const max = computed(() => Math.max(...props.series.flatMap((s) => s.values)) * 1.15)
+const max = computed(() => Math.max(1, ...props.series.flatMap((s) => s.values)) * 1.15)
 
 const paths = computed(() => props.series.map((s) => {
   const step = W / (s.values.length - 1)

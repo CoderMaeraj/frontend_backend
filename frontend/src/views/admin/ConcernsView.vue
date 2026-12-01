@@ -11,7 +11,7 @@
       </select>
     </div>
 
-    <div v-if="!list.length" class="layout"><div class="skeleton" style="height: 420px" /><div class="skeleton" style="height: 420px" /></div>
+    <div v-if="loading" class="layout"><div class="skeleton" style="height: 420px" /><div class="skeleton" style="height: 420px" /></div>
 
     <div v-else class="layout">
       <div class="card list">
@@ -83,8 +83,9 @@ import { adminApi } from '@/api'
 import { useToast } from '@/composables/useToast'
 
 const toast = useToast()
-const statuses = ['Open', 'Under review', 'Resolved', 'Closed']
+const statuses = ['Open', 'Under review', 'Resolved']
 const list = ref([])
+const loading = ref(true)
 const cur = ref(null)
 const filter = ref('')
 const saving = ref(false)
@@ -92,8 +93,14 @@ const edit = reactive({ status: '', notes: '' })
 const shown = computed(() => list.value.filter((c) => !filter.value || c.status === filter.value))
 
 onMounted(async () => {
-  list.value = await adminApi.getConcerns()
-  select(list.value[0])
+  try {
+    list.value = await adminApi.getConcerns()
+    if (list.value.length) select(list.value[0])
+  } catch (e) {
+    toast.error(e.message)
+  } finally {
+    loading.value = false
+  }
 })
 
 function select(c) {
@@ -105,10 +112,15 @@ const iconTone = (c) => ({ Open: 'red', 'Under review': 'blue' })[c.status] || '
 
 async function save() {
   saving.value = true
-  const updated = await adminApi.updateConcern(cur.value.id, { ...edit })
-  Object.assign(cur.value, updated)
-  saving.value = false
-  toast.success('Resolution saved')
+  const target = cur.value
+  try {
+    Object.assign(target, await adminApi.updateConcern(target.id, { ...edit }))
+    toast.success('Resolution saved')
+  } catch (e) {
+    toast.error(e.message)
+  } finally {
+    saving.value = false
+  }
 }
 </script>
 

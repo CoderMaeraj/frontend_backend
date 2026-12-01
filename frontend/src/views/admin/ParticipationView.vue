@@ -66,7 +66,7 @@
           <table class="table">
             <thead><tr><th>Mentor</th><th>Current mentees</th><th>Declared capacity</th><th>Availability</th></tr></thead>
             <tbody>
-              <tr v-for="m in d.lowAvailability" :key="m.name">
+              <tr v-for="m in d.lowAvailability" :key="m.id">
                 <td><div class="flex items-center gap-3"><UiAvatar :src="m.avatar" :name="m.name" :size="32" /><b>{{ m.name }}</b></div></td>
                 <td>{{ m.current }} / {{ m.capacity }}</td>
                 <td style="min-width: 160px"><div class="progress"><span :style="{ width: (m.current / m.capacity) * 100 + '%', background: avColor(m) }" /></div></td>
@@ -89,27 +89,31 @@ import StatCard from '@/components/ui/StatCard.vue'
 import ProgressRing from '@/components/ui/ProgressRing.vue'
 import UiAvatar from '@/components/ui/UiAvatar.vue'
 import { adminApi } from '@/api'
+import { useToast } from '@/composables/useToast'
 
+const toast = useToast()
 const d = ref(null)
 const range = ref('6')
 const topic = ref('')
 
-onMounted(async () => (d.value = await adminApi.getParticipation()))
-
-// filters (client-side for the demo; send as query params once the API supports them)
-const n = computed(() => Number(range.value))
-const share = computed(() => {
-  if (!topic.value) return 1
-  const total = d.value.topics.reduce((a, t) => a + t.requests, 0)
-  return d.value.topics.find((t) => t.topic === topic.value).requests / total
+onMounted(async () => {
+  try {
+    d.value = await adminApi.getParticipation()
+  } catch (e) {
+    toast.error(e.message)
+  }
 })
+
+// filters: each topic carries its own monthly series
+const n = computed(() => Number(range.value))
+const selected = computed(() => d.value.topics.find((t) => t.topic === topic.value))
 const months = computed(() => d.value.months.slice(-n.value))
-const reqs = computed(() => d.value.requests.slice(-n.value).map((v) => Math.round(v * share.value)))
-const done = computed(() => d.value.completed.slice(-n.value).map((v) => Math.round(v * share.value)))
+const reqs = computed(() => (selected.value?.monthlyRequests || d.value.requests).slice(-n.value))
+const done = computed(() => (selected.value?.monthlyCompleted || d.value.completed).slice(-n.value))
 const chartKey = computed(() => range.value + topic.value)
 
 const topics = computed(() => d.value.topics.filter((t) => !topic.value || t.topic === topic.value))
-const maxReq = computed(() => Math.max(...d.value.topics.map((t) => Math.max(t.requests, t.slots))))
+const maxReq = computed(() => Math.max(1, ...d.value.topics.map((t) => Math.max(t.requests, t.slots))))
 const gap = computed(() => topics.value.find((t) => t.requests / t.slots > 3))
 
 function level(t) {

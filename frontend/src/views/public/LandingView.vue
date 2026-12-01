@@ -81,7 +81,7 @@
               <UiAvatar :src="m.avatar" :name="m.name" :size="56" />
               <div class="grow">
                 <h4>{{ m.name }}</h4>
-                <p class="small muted">{{ m.title }}, {{ m.company }}</p>
+                <p class="small muted">{{ [m.title, m.company].filter(Boolean).join(', ') }}</p>
               </div>
             </div>
             <div class="flex wrap gap-1 mt-3">
@@ -92,7 +92,7 @@
               <RouterLink to="/login" class="link-btn small">View profile <ArrowRight /></RouterLink>
             </div>
           </SpotlightCard>
-          <template v-if="!mentors.length">
+          <template v-if="loadingMentors">
             <div v-for="i in 4" :key="i" class="skeleton" style="height: 170px" />
           </template>
         </div>
@@ -274,6 +274,7 @@ const root = ref(null)
 const beamWrap = ref(null)
 const beamFill = ref(null)
 const mentors = ref([])
+const loadingMentors = ref(true)
 const scrolled = ref(false)
 const navOpen = ref(false)
 const storyIdx = ref(0)
@@ -301,7 +302,13 @@ onMounted(async () => {
     })
   }, root.value)
 
-  mentors.value = await commonApi.getFeaturedMentors()
+  try {
+    mentors.value = await commonApi.getFeaturedMentors()
+  } catch {
+    mentors.value = [] // the landing page still works when the backend is down
+  } finally {
+    loadingMentors.value = false
+  }
 })
 
 onBeforeUnmount(() => {

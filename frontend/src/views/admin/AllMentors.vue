@@ -31,17 +31,17 @@
               <td>
                 <div class="flex items-center gap-3">
                   <UiAvatar :src="m.avatar" :name="m.name" :size="38" />
-                  <div><b>{{ m.name }}</b><p class="tiny muted">{{ m.title }} at {{ m.company }}</p></div>
+                  <div><b>{{ m.name }}</b><p class="tiny muted">{{ [m.title, m.company].filter(Boolean).join(' at ') }}</p></div>
                 </div>
               </td>
-              <td>{{ m.domain }}</td>
+              <td>{{ m.domain || '—' }}</td>
               <td><div class="flex wrap gap-1"><span v-for="t in m.tags.slice(0, 2)" :key="t" class="tag">{{ t }}</span><span v-if="m.tags.length > 2" class="tag tag-gray">+{{ m.tags.length - 2 }}</span></div></td>
               <td class="load">
                 <span class="small"><b>{{ m.activeMentees }}</b> / {{ m.capacity }}</span>
                 <div class="progress mt-1"><span :style="{ width: Math.min(100, (m.activeMentees / m.capacity) * 100) + '%', background: m.activeMentees >= m.capacity ? 'var(--danger)' : 'var(--primary)' }" /></div>
               </td>
               <td>{{ m.sessions }}</td>
-              <td><span class="rating"><Star /> {{ m.rating }}</span></td>
+              <td><span class="rating"><Star /> {{ m.rating ?? '—' }}</span></td>
               <td><StatusBadge :status="m.accountStatus === 'suspended' ? 'suspended' : m.available ? 'available' : 'busy'" /></td>
               <td class="right">
                 <div class="flex gap-2 justify-end">
@@ -63,11 +63,11 @@
           <UiAvatar :src="sel.avatar" :name="sel.name" :size="64" />
           <div class="grow min0">
             <h3>{{ sel.name }}</h3>
-            <p class="small muted">{{ sel.title }} at {{ sel.company }} · {{ sel.location }}</p>
+            <p class="small muted">{{ [[sel.title, sel.company].filter(Boolean).join(' at '), sel.location].filter(Boolean).join(' · ') }}</p>
             <div class="flex gap-2 wrap mt-2">
-              <span class="tag">{{ sel.domain }}</span>
-              <span class="tag tag-gray">{{ sel.experience }}+ yrs experience</span>
-              <span class="tag tag-gray"><Star class="ic" /> {{ sel.rating }} · {{ sel.sessions }} sessions</span>
+              <span v-if="sel.domain" class="tag">{{ sel.domain }}</span>
+              <span v-if="sel.experience != null" class="tag tag-gray">{{ sel.experience }}+ yrs experience</span>
+              <span class="tag tag-gray"><Star class="ic" /> {{ sel.rating ?? '—' }} · {{ sel.sessions }} sessions</span>
             </div>
           </div>
           <StatusBadge :status="sel.accountStatus === 'suspended' ? 'suspended' : sel.available ? 'available' : 'busy'" />
@@ -88,7 +88,7 @@
             <div v-for="s in sel.menteeList" :key="s.id" class="mini-row">
               <UiAvatar :src="s.avatar" :name="s.name" :size="30" />
               <b class="small grow">{{ s.name }}</b>
-              <span class="tag tag-gray">{{ s.careerGoal }}</span>
+              <span v-if="s.careerGoal" class="tag tag-gray">{{ s.careerGoal }}</span>
             </div>
           </div>
           <p v-else class="small muted">No active mentees.</p>
@@ -97,7 +97,7 @@
         <div v-if="sel.careerPath?.length">
           <span class="lbl"><Route /> Career path</span>
           <ul class="path">
-            <li v-for="c in sel.careerPath" :key="c.title + c.period"><b class="small">{{ c.title }}</b><span class="tiny muted"> · {{ c.org }} · {{ c.period }}</span></li>
+            <li v-for="c in sel.careerPath" :key="c.title + c.period"><b class="small">{{ c.title }}</b><span class="tiny muted"> · {{ [c.org, c.period].filter(Boolean).join(' · ') }}</span></li>
           </ul>
         </div>
       </div>
@@ -147,7 +147,7 @@ const tabs = computed(() => [
   { key: 'unavailable', label: 'Unavailable', count: count('unavailable') },
   { key: 'suspended', label: 'Suspended', count: count('suspended') }
 ])
-const domains = computed(() => [...new Set(list.value.map((m) => m.domain))].sort())
+const domains = computed(() => [...new Set(list.value.map((m) => m.domain).filter(Boolean))].sort())
 const atCapacity = computed(() => list.value.filter((m) => m.activeMentees >= m.capacity).length)
 const totalMentees = computed(() => list.value.reduce((s, m) => s + m.activeMentees, 0))
 
@@ -160,8 +160,13 @@ const shown = computed(() => {
 })
 
 onMounted(async () => {
-  list.value = await adminApi.getAllMentors()
-  loading.value = false
+  try {
+    list.value = await adminApi.getAllMentors()
+  } catch (e) {
+    toast.error(e.message)
+  } finally {
+    loading.value = false
+  }
 })
 
 function open(m) { sel.value = m; detailOpen.value = true }

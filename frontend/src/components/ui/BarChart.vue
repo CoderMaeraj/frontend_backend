@@ -30,7 +30,7 @@ const props = defineProps({
   height: { type: Number, default: 200 }
 })
 
-const max = computed(() => Math.max(...props.series.flatMap((s) => s.values)) * 1.1)
+const max = computed(() => Math.max(1, ...props.series.flatMap((s) => s.values)) * 1.1)
 const grown = ref(false)
 onMounted(() => setTimeout(() => (grown.value = true), 80))
 </script>

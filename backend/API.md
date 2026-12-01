@@ -1,4 +1,4 @@
-# MentorConnect API — Student, Mentor and Admin (mentor approval)
+# MentorConnect API — Student, Mentor, Admin and Public
 
 All endpoints are under `/api`, take and return JSON, and need `Authorization: Bearer <token>`
 from `/api/auth/login` or `/api/auth/register` (see the README for the auth API).
@@ -78,16 +78,37 @@ area + 30% of the student's skills the mentor has + 20% of the goal's key skills
 Rules: accept needs a pending request and free capacity; a request can be answered once; messages and
 sessions only for the mentor's own **active** mentorships. `progress` = % of the mentorship's action items completed.
 
-## Admin APIs — mentor approval only  (role: `admin`)
+## Admin APIs  (role: `admin`)
 
 | API | Method & endpoint | Request | Response | DB operations | Frontend |
 |---|---|---|---|---|---|
 | List applications | `GET /admin/mentor-applications?status=pending\|approved\|rejected&page=&perPage=` | — | `[{ id (mentorId), userId, name, email, avatar, accountStatus, role, company, location, careerPath (mentoring area), careerPathSteps[], expertise[], topics[], experience, workJoiningYear, summary, bio, linkedin, submitted, submittedAt, reviewedAt, status, profileCompletion, checklist{} }]`; header `X-Total-Count` | read `mentor`, `users` | MentorApprovals, MentorReview |
 | Approve / reject | `PATCH /admin/mentor-applications/:id` | `{ status: "approved"\|"rejected" }` | application | update `mentor.approved`, `mentor.reviewed_at` | MentorApprovals, MentorReview |
+| Overview | `GET /admin/overview` | — | `{ stats{}, deltas{} (% this month or null), requestStatus[], trend{ months, requests, completed }, directory{}, insight{ title, text } }` | counts | AdminOverview |
+| Participation | `GET /admin/participation` | — | `{ months[6], requests[], completed[], requestStatus[], capacityUsed, mentorsAvailable, lowAvailability[], topics[{ topic, requests, mentors, slots, monthlyRequests[], monthlyCompleted[] }] }` | counts | ParticipationView |
+| All mentors | `GET /admin/mentors-list` | — | `[{ id (mentorId), userId, name, email, avatar, title, company, accountStatus, domain, goals[], tags[], experience, about, linkedin, sessions, available, capacity, activeMentees, pendingRequests, menteeList[], careerPath[], rating, location }]` | read approved mentors | AllMentors |
+| All mentees | `GET /admin/mentees` | — | `[{ id (studentId), userId, name, email, avatar, accountStatus, academicLevel, programme, careerGoal, skills[], status, mentor, progress, nextSession }]` | read students | AllMentees |
+| Student profile | `GET /admin/students/:studentId` | — | student profile + `accountStatus` | read `student` | StudentProfileModal |
+| Suspend / reactivate | `PATCH /admin/users/:id/status` (`:id` = mentorId or studentId, by `role`) | `{ role: "mentor"\|"student", accountStatus: "active"\|"suspended" }` | `{ id, userId, role, name, accountStatus }` | update `users.account_status` | AllMentors, AllMentees |
+| Concerns | `GET /admin/concerns` | — | `[{ id, type, reporterType, reportedOn, status, mentee, mentor, details, notes, timeline[] }]` | read `concern_report` | ConcernsView |
+| Update concern | `PATCH /admin/concerns/:id` | `{ status?: "Open"\|"Under review"\|"Resolved", notes? ≤2000 }` | concern | update `concern_report.status`, `admin_notes` | ConcernsView |
 
 A mentor appears as a *pending application* once their profile is complete. Only pending applications
 can be decided (repeat or reverse → 409); only complete profiles can be approved; `changes_requested` is not supported (400).
 Without `status` all applications are listed (the admin page filters by tab). `checklist` is derived from the profile.
+
+---
+
+Concerns: `type` is the first sentence of `issue_summary`, and `timeline` is the submission plus the current status
+(the table has no title and no status history). There is no endpoint that creates a report yet.
+
+## Public & resources APIs
+
+| API | Method & endpoint | Access | Response | Frontend |
+|---|---|---|---|---|
+| Resources | `GET /resources?category=` | student, mentor | `[{ id, title, category, type, mins, thumb }]` (fixed list in `routes/public.py`; `thumb` is a frontend image key) | ResourcesView |
+| Public stats | `GET /public/stats` | no login | `{ mentors, areas, sessions, feedback: null }` | not displayed yet |
+| Featured mentors | `GET /public/mentors` | no login | up to 4 `{ id, name, avatar, title, company, tags[], available }` | LandingView |
 
 ---
 
@@ -107,11 +128,5 @@ Applied automatically at start-up (or `flask --app app migrate`); each is a null
 ## Frontend wiring
 
 `frontend/src/api/index.js` calls the backend directly (`http`) for every API above — no dummy data.
-Only these still use dummy data from `frontend/src/mock/db.js`, because they need admin-managed content or
-are admin pages outside this scope:
-
-- `GET /resources` (Resources page), `GET /public/stats`, `GET /public/mentors` (landing page).
-- Admin pages other than mentor approval: overview, all mentors, all mentees, participation, reports.
-
 Not collected anywhere (returned as `null`, hidden in the UI): `rating`, `location`, `institute`, request `mode`.
 Not built: photo upload (`avatar` is ignored) and notifications (the Settings toggles are disabled).

@@ -36,7 +36,7 @@
                 </div>
               </td>
               <td><span class="small">{{ s.programme }}</span><p class="tiny muted">{{ s.academicLevel }}</p></td>
-              <td><span class="tag">{{ s.careerGoal }}</span></td>
+              <td><span v-if="s.careerGoal" class="tag">{{ s.careerGoal }}</span><span v-else class="small muted">—</span></td>
               <td>
                 <div v-if="s.mentor" class="flex items-center gap-2">
                   <UiAvatar :src="s.mentor.avatar" :name="s.mentor.name" :size="26" />
@@ -125,8 +125,8 @@ const tabs = computed(() => [
   { key: 'completed', label: 'Completed', count: count('completed') },
   { key: 'unmatched', label: 'Unmatched', count: count('unmatched') }
 ])
-const goals = computed(() => [...new Set(list.value.map((s) => s.careerGoal))].sort())
-const levels = computed(() => [...new Set(list.value.map((s) => s.academicLevel))].sort())
+const goals = computed(() => [...new Set(list.value.map((s) => s.careerGoal).filter(Boolean))].sort())
+const levels = computed(() => [...new Set(list.value.map((s) => s.academicLevel).filter(Boolean))].sort())
 
 const shown = computed(() => {
   const t = q.value.trim().toLowerCase()
@@ -138,8 +138,13 @@ const shown = computed(() => {
 })
 
 onMounted(async () => {
-  list.value = await adminApi.getAllMentees()
-  loading.value = false
+  try {
+    list.value = await adminApi.getAllMentees()
+  } catch (e) {
+    toast.error(e.message)
+  } finally {
+    loading.value = false
+  }
 })
 
 function open(s) { sel.value = s; profileOpen.value = true }

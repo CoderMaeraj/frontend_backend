@@ -5,8 +5,8 @@ info:
   description: |
     REST API for the MentorConnect platform (Flask backend).
 
-    **Authentication**: every endpoint except `/api/health`, `/api/auth/register` and
-    `/api/auth/login` needs an `Authorization: Bearer <token>` header. The token is a HS256 JWT
+    **Authentication**: every endpoint except `/api/health`, `/api/public/*`, `/api/auth/register`
+    and `/api/auth/login` needs an `Authorization: Bearer <token>` header. The token is a HS256 JWT
     returned by register/login (lifetime 24 h, or 7 days with `remember: true`).
     The current user is always taken from the token; ids in URLs/bodies only select resources,
     which are then checked for ownership (another user's resource answers **404**).
@@ -48,7 +48,9 @@ tags:
   - name: Mentor
     description: Mentor profile, availability, requests, mentees, messages and sessions
   - name: Admin
-    description: Mentor application review
+    description: Mentor applications, directories, account status, analytics and concerns
+  - name: Public
+    description: Landing page and resources
 
 security:
   - bearerAuth: []
@@ -1269,6 +1271,296 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
 
+  /api/admin/overview:
+    get:
+      tags: [Admin]
+      summary: Programme overview
+      description: |
+        Role: admin. Headline numbers, % growth this month (`null` when there is nothing to compare with),
+        request status, 6-month trend, directory summary and the most common unmet career goal.
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminOverview'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /api/admin/participation:
+    get:
+      tags: [Admin]
+      summary: Participation analytics
+      description: |
+        Role: admin. Aggregated data only (no student identities). Monthly series cover the last 6
+        months in IST, oldest first. `topics` are the career goals.
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminParticipation'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /api/admin/mentors-list:
+    get:
+      tags: [Admin]
+      summary: All approved mentors with their current load
+      description: |
+        Role: admin. Suspended mentors are included. `rating` and `location` are not collected (null).
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/AdminMentor'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /api/admin/mentees:
+    get:
+      tags: [Admin]
+      summary: All students with their mentorship state
+      description: |
+        Role: admin. `status` precedence: active, pending, completed, unmatched.
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/AdminMentee'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /api/admin/students/{studentId}:
+    get:
+      tags: [Admin]
+      summary: Full student profile
+      description: |
+        Role: admin.
+      parameters:
+        - name: studentId
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                description: Student profile (as in GET /api/mentor/students/{studentId}, always with email) plus accountStatus.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/admin/users/{profileId}/status:
+    patch:
+      tags: [Admin]
+      summary: Suspend or reactivate a mentor or student
+      description: |
+        Role: admin. `profileId` is the **mentor id** or **student id** (according to `role`), as returned
+        by the two directories; it is not the user id. Suspended users cannot log in, their tokens stop
+        working, and suspended mentors are hidden from students.
+      parameters:
+        - name: profileId
+          in: path
+          required: true
+          schema:
+            type: integer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [role, accountStatus]
+              properties:
+                role:
+                  type: string
+                  enum: [mentor, student]
+                accountStatus:
+                  type: string
+                  enum: [active, suspended]
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id:
+                    type: integer
+                  userId:
+                    type: integer
+                  role:
+                    type: string
+                  name:
+                    type: string
+                  accountStatus:
+                    type: string
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/admin/concerns:
+    get:
+      tags: [Admin]
+      summary: Reported concerns, newest first
+      description: |
+        Role: admin.
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Concern'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /api/admin/concerns/{concernId}:
+    patch:
+      tags: [Admin]
+      summary: Update a concern's status and private notes
+      description: |
+        Role: admin. Send `status` and/or `notes`.
+      parameters:
+        - name: concernId
+          in: path
+          required: true
+          schema:
+            type: integer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                status:
+                  $ref: '#/components/schemas/ConcernStatus'
+                notes:
+                  type: string
+                  maxLength: 2000
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Concern'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  # ------------------------------------------------------------------ public & resources
+  /api/resources:
+    get:
+      tags: [Public]
+      summary: Career resources
+      description: |
+        Role: student or mentor (no profile gate). The catalogue is fixed in the backend. `thumb` is the
+        key of an image bundled with the frontend.
+      parameters:
+        - name: category
+          in: query
+          description: Omit or send `All` for everything.
+          schema:
+            type: string
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Resource'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /api/public/stats:
+    get:
+      tags: [Public]
+      summary: Landing-page numbers
+      security: []
+      description: |
+        No login needed. `feedback` is not collected (null).
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  mentors:
+                    type: integer
+                  areas:
+                    type: integer
+                  sessions:
+                    type: integer
+                  feedback:
+                    type: integer
+                    nullable: true
+
+  /api/public/mentors:
+    get:
+      tags: [Public]
+      summary: Featured mentors for the landing page
+      security: []
+      description: |
+        No login needed. At most 4 approved, active mentors with public card fields only.
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/FeaturedMentor'
+
 components:
   securitySchemes:
     bearerAuth:
@@ -1334,6 +1626,263 @@ components:
             $ref: '#/components/schemas/Error'
 
   schemas:
+    ConcernStatus:
+      type: string
+      enum: [Open, Under review, Resolved]
+
+    AdminMentor:
+      type: object
+      properties:
+        id:
+          type: integer
+        userId:
+          type: integer
+        name:
+          type: string
+        email:
+          type: string
+        avatar:
+          type: string
+          nullable: true
+        title:
+          type: string
+          nullable: true
+        company:
+          type: string
+          nullable: true
+        accountStatus:
+          type: string
+        location:
+          type: string
+          nullable: true
+        domain:
+          type: string
+          nullable: true
+        goals:
+          type: array
+          items:
+            type: string
+        tags:
+          type: array
+          items:
+            type: string
+        experience:
+          type: integer
+          nullable: true
+        about:
+          type: string
+          nullable: true
+        linkedin:
+          type: string
+          nullable: true
+        rating:
+          type: number
+          nullable: true
+        sessions:
+          type: integer
+        available:
+          type: boolean
+        capacity:
+          type: integer
+        activeMentees:
+          type: integer
+        pendingRequests:
+          type: integer
+        menteeList:
+          type: array
+          items:
+            type: object
+        careerPath:
+          type: array
+          items:
+            type: object
+
+    AdminMentee:
+      type: object
+      properties:
+        id:
+          type: integer
+        userId:
+          type: integer
+        name:
+          type: string
+        email:
+          type: string
+        avatar:
+          type: string
+          nullable: true
+        accountStatus:
+          type: string
+        academicLevel:
+          type: string
+          nullable: true
+        programme:
+          type: string
+          nullable: true
+        careerGoal:
+          type: string
+          nullable: true
+        skills:
+          type: array
+          items:
+            type: string
+        status:
+          type: string
+        mentor:
+          type: object
+          nullable: true
+        progress:
+          type: integer
+          nullable: true
+        nextSession:
+          type: string
+          nullable: true
+
+    RequestStatusCount:
+      type: object
+      properties:
+        label:
+          type: string
+        value:
+          type: integer
+        color:
+          type: string
+
+    AdminOverview:
+      type: object
+      properties:
+        stats:
+          type: object
+        deltas:
+          type: object
+        requestStatus:
+          type: array
+          items:
+            $ref: '#/components/schemas/RequestStatusCount'
+        trend:
+          type: object
+        directory:
+          type: object
+        insight:
+          type: object
+
+    ParticipationTopic:
+      type: object
+      properties:
+        topic:
+          type: string
+        requests:
+          type: integer
+        mentors:
+          type: integer
+        slots:
+          type: integer
+        monthlyRequests:
+          type: array
+          items:
+            type: integer
+        monthlyCompleted:
+          type: array
+          items:
+            type: integer
+
+    AdminParticipation:
+      type: object
+      properties:
+        months:
+          type: array
+          items:
+            type: string
+        requests:
+          type: array
+          items:
+            type: integer
+        completed:
+          type: array
+          items:
+            type: integer
+        requestStatus:
+          type: array
+          items:
+            $ref: '#/components/schemas/RequestStatusCount'
+        capacityUsed:
+          type: integer
+        mentorsAvailable:
+          type: integer
+        lowAvailability:
+          type: array
+          items:
+            type: object
+        topics:
+          type: array
+          items:
+            $ref: '#/components/schemas/ParticipationTopic'
+
+    Concern:
+      type: object
+      properties:
+        id:
+          type: integer
+        type:
+          type: string
+        reporterType:
+          type: string
+        reportedOn:
+          type: string
+        status:
+          $ref: '#/components/schemas/ConcernStatus'
+        mentee:
+          type: string
+        mentor:
+          type: string
+        details:
+          type: string
+        notes:
+          type: string
+        timeline:
+          type: array
+          items:
+            type: object
+
+    Resource:
+      type: object
+      properties:
+        id:
+          type: integer
+        title:
+          type: string
+        category:
+          type: string
+        type:
+          type: string
+        mins:
+          type: integer
+        thumb:
+          type: string
+
+    FeaturedMentor:
+      type: object
+      properties:
+        id:
+          type: integer
+        name:
+          type: string
+        avatar:
+          type: string
+          nullable: true
+        title:
+          type: string
+          nullable: true
+        company:
+          type: string
+          nullable: true
+        tags:
+          type: array
+          items:
+            type: string
+        available:
+          type: boolean
+
     Error:
       type: object
       required: [message]

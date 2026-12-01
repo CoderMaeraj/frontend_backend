@@ -39,7 +39,7 @@ const total = computed(() => props.data.reduce((a, b) => a + b.value, 0))
 const segments = computed(() => {
   let start = 0
   return props.data.map((d) => {
-    const pct = (d.value / total.value) * 100
+    const pct = (d.value / (total.value || 1)) * 100
     const seg = { ...d, pct, start }
     start += pct
     return seg

@@ -45,8 +45,13 @@ const loading = ref(true)
 const saved = ref([])
 
 watch(cat, async (c) => {
-  list.value = await commonApi.getResources({ category: c })
-  loading.value = false
+  try {
+    list.value = await commonApi.getResources({ category: c })
+  } catch (e) {
+    toast.error(e.message)
+  } finally {
+    loading.value = false
+  }
 }, { immediate: true })
 
 function toggle(r) {

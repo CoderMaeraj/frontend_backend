@@ -10,11 +10,11 @@
 
     <div v-if="!d" class="grid grid-4"><div v-for="i in 4" :key="i" class="skeleton" style="height: 104px" /></div>
     <div v-else class="grid stats stagger">
-      <StatCard :icon="GraduationCap" label="Total students" :value="d.stats.totalStudents" :delta="8" color="indigo" />
-      <StatCard :icon="UserCheck" label="Approved mentors" :value="d.stats.approvedMentors" :delta="5" color="teal" />
+      <StatCard :icon="GraduationCap" label="Total students" :value="d.stats.totalStudents" :delta="d.deltas.totalStudents ?? undefined" color="indigo" />
+      <StatCard :icon="UserCheck" label="Approved mentors" :value="d.stats.approvedMentors" :delta="d.deltas.approvedMentors ?? undefined" color="teal" />
       <StatCard :icon="Inbox" label="Pending requests" :value="d.stats.pendingRequests" color="amber" />
-      <StatCard :icon="HeartHandshake" label="Active mentorships" :value="d.stats.activeMentorships" :delta="12" color="rose" />
-      <StatCard :icon="CalendarCheck" label="Completed sessions" :value="d.stats.completedSessions" :delta="18" color="blue" />
+      <StatCard :icon="HeartHandshake" label="Active mentorships" :value="d.stats.activeMentorships" :delta="d.deltas.activeMentorships ?? undefined" color="rose" />
+      <StatCard :icon="CalendarCheck" label="Completed sessions" :value="d.stats.completedSessions" :delta="d.deltas.completedSessions ?? undefined" color="blue" />
     </div>
 
     <div v-if="d" class="grid grid-2">
@@ -24,7 +24,7 @@
           <h4>All mentors</h4>
           <p class="small muted">{{ d.directory.mentors }} approved · {{ d.directory.availableMentors }} available now</p>
         </div>
-        <div class="faces"><UiAvatar v-for="m in d.directory.mentorAvatars" :key="m.name" :src="m.avatar" :name="m.name" :size="30" /></div>
+        <div class="faces"><UiAvatar v-for="m in d.directory.mentorAvatars" :key="m.id" :src="m.avatar" :name="m.name" :size="30" /></div>
         <ArrowRight class="go" />
       </RouterLink>
       <RouterLink to="/admin/all-mentees" class="card card-hover dir fade-up" style="animation-delay: 0.06s">
@@ -33,7 +33,7 @@
           <h4>All mentees</h4>
           <p class="small muted">{{ d.directory.activeMentees }} in active mentorships · {{ d.directory.unmatchedMentees }} not matched</p>
         </div>
-        <div class="faces"><UiAvatar v-for="s in d.directory.menteeAvatars" :key="s.name" :src="s.avatar" :name="s.name" :size="30" /></div>
+        <div class="faces"><UiAvatar v-for="s in d.directory.menteeAvatars" :key="s.id" :src="s.avatar" :name="s.name" :size="30" /></div>
         <ArrowRight class="go" />
       </RouterLink>
     </div>
@@ -63,8 +63,8 @@
         <div class="flex items-start gap-3 mt-3">
           <span class="icon-box"><Lightbulb /></span>
           <div>
-            <h3 class="hl">6 students need higher-studies guidance</h3>
-            <p class="small muted mt-1">These students chose 'Higher studies' as their primary goal and are awaiting mentor matches.</p>
+            <h3 class="hl">{{ d.insight.title }}</h3>
+            <p class="small muted mt-1">{{ d.insight.text }}</p>
           </div>
         </div>
         <RouterLink to="/admin/participation" class="btn btn-soft btn-sm mt-4">View unmet needs <ArrowRight /></RouterLink>
@@ -96,14 +96,20 @@ import StatCard from '@/components/ui/StatCard.vue'
 import UiAvatar from '@/components/ui/UiAvatar.vue'
 import LineChart from '@/components/ui/LineChart.vue'
 import { adminApi } from '@/api'
+import { useToast } from '@/composables/useToast'
 
+const toast = useToast()
 const d = ref(null)
 const grown = ref(false)
-const totalReq = computed(() => d.value.requestStatus.reduce((a, b) => a + b.value, 0))
+const totalReq = computed(() => d.value.requestStatus.reduce((a, b) => a + b.value, 0) || 1)
 
 onMounted(async () => {
-  d.value = await adminApi.getOverview()
-  setTimeout(() => (grown.value = true), 100)
+  try {
+    d.value = await adminApi.getOverview()
+    setTimeout(() => (grown.value = true), 100)
+  } catch (e) {
+    toast.error(e.message)
+  }
 })
 </script>
 
