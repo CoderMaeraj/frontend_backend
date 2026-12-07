@@ -2,7 +2,7 @@
   <SpotlightCard class="mcard">
     <div class="top">
       <div class="photo">
-        <img v-if="mentor.avatar" :src="mentor.avatar" :alt="mentor.name" />
+        <img v-if="mentor.avatar" :src="mediaUrl(mentor.avatar)" :alt="mentor.name" />
         <UiAvatar v-else :name="mentor.name" :size="64" />
       </div>
       <ProgressRing :value="mentor.match" :size="50" :stroke="5" color="#d5a64a" />
@@ -19,18 +19,21 @@
     </div>
     <p v-if="mentor.quote" class="quote small">“{{ mentor.quote }}”</p>
     <div class="flex items-center justify-between foot">
-      <StatusBadge :status="mentor.available ? 'available' : 'busy'" />
-      <RouterLink :to="`/student/mentors/${mentor.id}`" class="btn btn-outline btn-sm view-btn">View profile <ArrowRight /></RouterLink>
+      <span v-if="mentor.isMyMentor" class="badge badge-primary">Your mentor</span>
+      <StatusBadge v-else :status="mentor.available ? 'available' : 'busy'" />
+      <RouterLink v-if="mentor.isMyMentor" to="/student/messages" class="btn btn-outline btn-sm view-btn" title="Ask for another meeting from the chat">Open chat <MessageCircle /></RouterLink>
+      <RouterLink v-else :to="`/student/mentors/${mentor.id}`" class="btn btn-outline btn-sm view-btn">View profile <ArrowRight /></RouterLink>
     </div>
   </SpotlightCard>
 </template>
 
 <script setup>
-import { ArrowRight, BadgeCheck } from '@lucide/vue'
+import { ArrowRight, BadgeCheck, MessageCircle } from '@lucide/vue'
 import SpotlightCard from './ui/SpotlightCard.vue'
 import ProgressRing from './ui/ProgressRing.vue'
 import StatusBadge from './ui/StatusBadge.vue'
 import UiAvatar from './ui/UiAvatar.vue'
+import { mediaUrl } from '@/api/client'
 
 defineProps({ mentor: { type: Object, required: true } })
 </script>

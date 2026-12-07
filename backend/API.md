@@ -33,8 +33,11 @@ Errors are `{ "message": "..." }`. Passwords, hashes and tokens are never return
 | API | Method & endpoint | Request | Response | DB operations | Frontend |
 |---|---|---|---|---|---|
 | Form options | `GET /options` | — | `{ careerGoals[{ name, description }], skills[], academicLevels[] }` | read `career_goals`, `skills` | StudentProfile, MentorProfile, FindMentors, SendRequest |
-| Update account | `PATCH /account` | `{ name? ≤120, email? }` (email must be unique) | `{ user }` (same shape as `/auth/me`) | update `users` | SettingsView |
+| Update account | `PATCH /account` | `{ name? ≤120 }` (the email cannot be changed: sending a different `email` is a 400) | `{ user }` (same shape as `/auth/me`) | update `users.name` | SettingsView |
 | Change password | `PUT /account/password` | `{ currentPassword, newPassword ≥6 }` | `{ message }` (403 if the current password is wrong) | update `users.password` (hashed) | SettingsView |
+| Upload photo | `POST /account/photo` (**any role**, incl. admin) | multipart `photo` — PNG/JPG/GIF/WebP (checked by content), ≤2 MB | `{ user }` with `avatar: "uploads/avatars/<file>"` | file in `UPLOAD_FOLDER/avatars`, update `users.user_photo` (old file deleted) | SettingsView |
+| Remove photo | `DELETE /account/photo` (**any role**) | — | `{ user }` with `avatar: null` | delete file, clear `users.user_photo` | SettingsView |
+| Serve photo | `GET /uploads/avatars/:file` (public) | — | the image | — | UiAvatar, MentorCard, MentorDetail (`mediaUrl()`) |
 
 ## Student APIs  (role: `student`)
 
@@ -45,11 +48,15 @@ Errors are `{ "message": "..." }`. Passwords, hashes and tokens are never return
 | Browse / search mentors | `GET /mentors?q=&goal=&domain=&availability=available&sort=match\|experience` | profile | — | `[{ id, name, avatar, photo, title, company, location, domain, goals[], tags[], experience, match, available, rating, sessions, quote, about, linkedin }]` | read approved, active, complete mentors + skills, availability, mentorship counts | FindMentors, StudentHome, MentorCard |
 | Mentor detail | `GET /mentors/:id` | profile | — | card fields + `careerPath[{ title, organization, org, startYear, endYear, period }]`, `slots[]` (next 14 days, ≤8) | read mentor, `mentor_career_path`, `mentor_availability` | MentorDetail, SendRequest |
 | List my requests | `GET /student/requests` | profile | — | `[{ id, mentorId, mentor{ id,name,avatar,title,company }, goal, message, status, sentOn, sentAt, respondedAt, slot, reason }]` | read `mentoring_request` | MyRequests, StudentHome, MentorDetail |
-| Send request | `POST /student/requests` | profile | `{ mentorId, goal, message? ≤500, slot? }` (`slot` = one of the mentor's `slots`) | 201 request | insert `mentoring_request` (+ `preferred_slot_id`, `preferred_date`) | SendRequest |
+| Send request | `POST /student/requests` | profile | `{ mentorId, goal, message? ≤500, slot? }` (`slot` = one of the mentor's `slots`); 409 if the mentor is already the student's active mentor (mentor cards carry `isMyMentor`) | 201 request | insert `mentoring_request` (+ `preferred_slot_id`, `preferred_date`) | SendRequest |
 | Cancel request | `PATCH /student/requests/:id/cancel` | profile | — | request (`status: "cancelled"`) | update `mentoring_request` | MyRequests |
-| Active mentorship | `GET /student/mentorship` | profile | — | `null`, or `{ id, status, startDate, goal, mentor{card}, session{ id,date,time,link,status }, messages[{ id,from,text,time,sentAt }], notes, actionItems[{ id,text,done }], completed }`; marks mentor messages read | read `mentorship`, `mentorship_session_history`, `message`, `session_summary`, `action_items` | SessionView (Messages), StudentHome |
+| Active mentorship | `GET /student/mentorship` | profile | — | `null`, or `{ id, status, startDate, goal, mentor{card}, session{ id,date,time,link,status,startsAt,endsAt,joinFrom }, messages[{ id,from,text,time,sentAt }], notes, actionItems[{ id,text,done }], completed, meetingRequests[{ id,slot,date,time,status: requested\|declined,link }], slots[] }`; marks mentor messages read | read `mentorship`, `mentorship_session_history`, `message`, `session_summary`, `action_items` | SessionView (Messages), StudentHome |
 | Send message | `POST /student/mentorship/messages` | profile | `{ text ≤2000 }` | 201 message | insert `message` (`sender=student`) | SessionView |
-| Update mentorship | `PATCH /student/mentorship` | profile | `{ actionItems?: [{ id, done }], completed?: true }` | mentorship (as GET) | update `action_items`; set past booked session `COMPLETED` | SessionView |
+| My mentors | `GET /student/my-mentors` | profile | — | `{ active[], past[] }`, each `{ mentorshipId, status, mentor{card}, goal, startDate, endDate, endedBy (student\|mentor\|null), endReason, sessionsCompleted, nextMeeting, pendingMeetingRequests }` | read `mentorship` | MyMentor |
+| End mentorship | `POST /student/mentorships/:id/end` | profile | `{ reason? ≤300 }` | `{ active[], past[] }` (409 if not active) | `mentorship.status=Ended`, `end_date`=today, `ended_by=student`, `end_reason`; upcoming `BOOKED` + `REQUESTED` meetings → `CANCELLED`; closing chat message | MyMentor |
+| Request a meeting | `POST /student/mentorship/meetings` | profile | `{ slot }` (one of the mentorship's `slots`); 409 while a request is pending or a booked meeting has not ended yet (`hasUpcomingMeeting` in GET /student/mentorship) | 201 mentorship | insert `mentorship_session_history` (`REQUESTED`) + chat message | SessionView |
+| Withdraw meeting request | `PATCH /student/mentorship/meetings/:id/cancel` | profile | — | mentorship | `REQUESTED` → `CANCELLED` + chat message | SessionView |
+| Update mentorship | `PATCH /student/mentorship` | profile | `{ actionItems?: [{ id, done }], completed?: true, sessionId? }` — `completed` only once the session's end time has passed (409 before; `canMarkComplete` in GET) | mentorship (as GET) | update `action_items`; set that booked session (else the latest ended one) `COMPLETED` | SessionView |
 
 Rules: one **pending** request at a time; no request to a mentor you are already matched with; the mentor
 must be approved, available and below capacity; only pending requests can be cancelled; `completed`
@@ -64,15 +71,19 @@ area + 30% of the student's skills the mentor has + 20% of the goal's key skills
 | Update profile | `PUT /mentor/profile` | — | any of `{ name, workRole, company, workJoiningYear (1950–now), bio ≤300, linkedin, skills[], mentoringArea, careerPath[{ title, organization?, startYear, endYear? }] }`; `avatar` is ignored | same as Get | update `users.name`, `mentor`; replace `mentor_skills`, `mentor_career_path` | MentorProfile |
 | Get availability | `GET /mentor/availability` | profile | — | `{ available, maxMentees, filled, timezone:"IST", schedule[{ day, enabled, ranges[{ id,start,end }] }] }` | read `mentor_availability` | AvailabilityView, MenteeRequests |
 | Update availability | `PUT /mentor/availability` | profile | `{ available?, maxMentees? (1–10, ≥ filled), timezone? ("IST"), schedule?[{ day, enabled, ranges[{ start:"HH:MM", end }] }] }` | same as Get | diff-update `mentor_availability` (unchanged rows keep ids; removed rows are deleted, bookings → NULL) | AvailabilityView |
+| End mentoring | `POST /mentor/mentees/:id/end` (`:id` = mentorship id) | approved | `{ reason? ≤300 }` | `{ list, capacity }` (409 if not active) | `mentorship.status=Ended`, `end_date`, `ended_by=mentor`, `end_reason`; upcoming `BOOKED` + `REQUESTED` meetings → `CANCELLED`; closing chat message | MyMentees |
 | Dashboard | `GET /mentor/dashboard` | approved | — | `{ pending, mentees, capacity, sessions, rating:null, upcoming[{ id,name,avatar,when,goal }], recentRequests[≤3] }` | counts over requests/mentorships/sessions | MentorHome |
 | Incoming requests | `GET /mentor/requests` | approved | — | `[{ id, studentId, name, avatar, course, institute, goal, topic, message, status, receivedAgo, sentOn, sentAt, slot, mode, reason }]` (cancelled excluded) | read `mentoring_request` | MenteeRequests, MentorHome |
 | Accept / decline | `PATCH /mentor/requests/:id` | approved | `{ status: "accepted"\|"declined", reason? ≤200 }` | request | update request; on accept insert `mentorship` (+ booked `mentorship_session_history` for the chosen future slot) | MenteeRequests |
 | Student profile | `GET /mentor/students/:id` | approved | — | `{ id, name, email (only after acceptance), avatar, academicLevel, programme, dualDegree, bio, careerGoal, linkedin, skills[], joinedOn, pastMentorships }` | read `student` (must have a non-cancelled request to this mentor) | StudentProfileModal |
 | My mentees | `GET /mentor/mentees` | approved | — | `{ list[{ id (mentorship id), studentId, name, avatar, course, institute, goal, nextSession, lastNote, progress, startDate }], capacity }` | read active `mentorship` | MyMentees |
 | Conversations | `GET /mentor/conversations` | approved | — | `[{ mentee, lastMessage, unread }]` | read `message` | MentorMessages |
-| Conversation | `GET /mentor/conversations/:menteeId` | approved | — | `{ mentee, messages[] }`; marks student messages read | read/update `message` | MentorMessages |
+| Conversation | `GET /mentor/conversations/:menteeId` | approved | — | `{ mentee (incl. meetingRequests[], nextMeeting{ id,slot,date,time,status,link,startsAt,endsAt,joinFrom } \| null), messages[] }`; marks student messages read. `nextMeeting` = next booked meeting that has not ended; Join is open from `joinFrom` (10 min before) to `endsAt` (ISO, IST offset) | read/update `message` | MentorMessages |
+| Set meeting link | `PUT /mentor/meetings/:id/link` | approved | `{ link: "https://..." \| null }` | `{ mentee, messages[] }` (409 if not booked or already ended) | update `google_meet_link`; chat message when it changes | MentorMessages |
+| Answer meeting request | `PATCH /mentor/meetings/:id` | approved | `{ status: "accepted"\|"declined", link? (http/https), reason? ≤200 }` | `{ mentee, messages[] }` | `REQUESTED` → `BOOKED` (+ `google_meet_link`) or `DECLINED`; chat message | MentorMessages |
 | Send message | `POST /mentor/conversations/:menteeId/messages` | approved | `{ text ≤2000 }` | 201 message | insert `message` (`sender=mentor`) | MentorMessages |
-| Session history | `GET /mentor/sessions` | approved | — | `{ list[{ id, menteeId, mentee, date, time, title, summary, status, actionItems[] }], mentees[names], menteeOptions[{ id,name }] }` | read sessions + summaries | SessionsView |
+| Session history | `GET /mentor/sessions` | approved | — | `{ list[{ id, menteeId, mentee, date, isoDate, time, upcoming, title, summary, status, actionItems[{ id,text,status,done }] }], mentees[names], menteeOptions[{ id,name }] }` | read sessions + summaries | SessionsView |
+| Notes & actions for a meeting | `PUT /mentor/sessions/:id` | approved | `{ title? ≤150, summary ≤500, actionItems?[{ text, done }] }` — new items only; existing ones are kept (≤20 per session). Only for a non-cancelled meeting with an active mentee that has already taken place | session | mark session completed, upsert its `session_summary`, insert `action_items` | SessionsView |
 | Record session | `POST /mentor/sessions` | approved | `{ menteeId? \| mentee (name), date ("16 Oct 2026" or ISO, not future), title? ≤150, summary ≤500, actionItems?[{ text, done }] ≤20 }` | 201 session | complete the booked session on that date or insert a completed one; insert `session_summary`, `action_items` | SessionsView |
 
 Rules: accept needs a pending request and free capacity; a request can be answered once; messages and
@@ -113,6 +124,8 @@ Concerns: `type` is the first sentence of `issue_summary`, and `timeline` is the
 ---
 
 ## Schema changes (`migrations.py`)
+
+- `mentorship.ended_by`, `mentorship.end_reason`: who ended a mentorship early and why.
 
 Applied automatically at start-up (or `flask --app app migrate`); each is a nullable/defaulted column add, no data is changed.
 

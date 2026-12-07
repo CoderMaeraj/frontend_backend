@@ -29,7 +29,11 @@
         </div>
         <div v-else class="skeleton" style="height: 76px" />
 
-        <div v-if="route.query.slot" class="notice"><Clock /> Preferred slot: {{ route.query.slot }}</div>
+        <div v-if="m?.isMyMentor" class="notice notice-success">
+          <Clock /> {{ m.name.split(' ')[0] }} is already your mentor, so there is no need for a new request.
+          <RouterLink :to="{ path: '/student/messages', query: route.query.slot ? { slot: route.query.slot } : {} }" class="link-btn">Request a meeting in chat</RouterLink>
+        </div>
+        <div v-else-if="route.query.slot" class="notice"><Clock /> Preferred slot: {{ route.query.slot }}</div>
 
         <div class="field">
           <label class="label">What is your primary career goal for this mentorship? <span style="color: var(--danger)">*</span></label>
@@ -47,7 +51,7 @@
 
         <div class="notice"><Lock /> Your message is private and will only be shared with this mentor if they accept your request.</div>
 
-        <button class="btn btn-primary btn-lg btn-block" :disabled="!goal || sending">
+        <button class="btn btn-primary btn-lg btn-block" :disabled="!goal || sending || m?.isMyMentor">
           <span v-if="sending" class="spinner" /><template v-else>Send request <Send /></template>
         </button>
       </form>

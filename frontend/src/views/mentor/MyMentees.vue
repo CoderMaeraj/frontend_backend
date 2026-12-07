@@ -39,6 +39,8 @@
           <RouterLink :to="`/mentor/messages/${m.id}`" class="btn btn-primary btn-sm"><MessageSquare /> Open conversation</RouterLink>
           <button type="button" class="btn btn-outline btn-sm" :disabled="!m.studentId" @click="openProfile(m)"><UserRound /> View profile</button>
           <RouterLink to="/mentor/sessions" class="btn btn-outline btn-sm"><CalendarDays /> View sessions</RouterLink>
+          <span class="grow" />
+          <button type="button" class="btn btn-danger-outline btn-sm" @click="askEnd(m)"><UserX /> End mentoring</button>
         </div>
       </div>
     </div>
@@ -59,12 +61,36 @@
         <RouterLink v-if="selected" :to="`/mentor/messages/${selected.id}`" class="btn btn-primary"><MessageSquare /> Open conversation</RouterLink>
       </template>
     </StudentProfileModal>
+
+    <UiModal v-model="confirmOpen" :title="`End mentoring ${ending?.name || ''}?`">
+      <div v-if="ending" class="stack-sm">
+        <p class="small">This will:</p>
+        <ul class="small consequences">
+          <li>end your mentorship with {{ firstName(ending) }} and close your conversation,</li>
+          <li v-if="ending.nextMeeting || ending.meetingRequests?.length">cancel your upcoming meetings and meeting requests with them,</li>
+          <li>free a space, so you can accept a new mentee.</li>
+        </ul>
+        <p class="tiny muted">{{ firstName(ending) }} will see that you ended the mentorship (and your reason, if you give one). Completed sessions and action items stay in their history. This cannot be undone.</p>
+        <div class="field mt-2">
+          <label class="label" for="end-reason">Reason <span class="muted">(optional, shared with {{ firstName(ending) }})</span></label>
+          <textarea id="end-reason" v-model="reason" class="textarea" rows="3" maxlength="300" placeholder="e.g. We've covered your goals, best of luck!" />
+          <span class="tiny muted" style="text-align: right">{{ reason.length }}/300</span>
+        </div>
+      </div>
+      <template #footer>
+        <button type="button" class="btn btn-ghost" :disabled="endBusy" @click="confirmOpen = false">Keep mentoring</button>
+        <button type="button" class="btn btn-danger" :disabled="endBusy" @click="endMentoring">
+          <span v-if="endBusy" class="spinner" /><template v-else>End mentoring</template>
+        </button>
+      </template>
+    </UiModal>
   </div>
 </template>
 
 <script setup>
 import { ref, onMounted } from 'vue'
-import { Info, CalendarDays, Target, NotebookPen, MessageSquare, UserRound } from '@lucide/vue'
+import { Info, CalendarDays, Target, NotebookPen, MessageSquare, UserRound, UserX } from '@lucide/vue'
+import UiModal from '@/components/ui/UiModal.vue'
 import UiAvatar from '@/components/ui/UiAvatar.vue'
 import StatusBadge from '@/components/ui/StatusBadge.vue'
 import StudentProfileModal from '@/components/StudentProfileModal.vue'
@@ -84,6 +110,40 @@ onMounted(async () => {
   }
 })
 
+// Ending the mentorship with one mentee
+const confirmOpen = ref(false)
+const ending = ref(null)
+const reason = ref('')
+const endBusy = ref(false)
+const firstName = (m) => m.name.split(' ')[0]
+
+function askEnd(m) {
+  ending.value = m
+  reason.value = ''
+  confirmOpen.value = true
+}
+
+async function endMentoring() {
+  const m = ending.value
+  if (!m) return
+  endBusy.value = true
+  try {
+    data.value = await mentorApi.endMentee(m.id, reason.value.trim())
+    confirmOpen.value = false
+    if (selected.value?.id === m.id) profileOpen.value = false
+    toast.success(`Your mentorship with ${m.name} has ended`)
+  } catch (e) {
+    toast.error(e.message)
+    if (e.status === 404 || e.status === 409) {
+      // already ended (e.g. by the student or in another tab): refresh the list
+      confirmOpen.value = false
+      data.value = await mentorApi.getMentees().catch(() => data.value)
+    }
+  } finally {
+    endBusy.value = false
+  }
+}
+
 function openProfile(m) {
   if (!m.studentId) return
   selected.value = m
@@ -101,6 +161,7 @@ function openProfile(m) {
 .plain:disabled { cursor: default; }
 .name-link { font-weight: 700; border-radius: 4px; }
 .name-link:not(:disabled):hover { color: var(--primary-text); text-decoration: underline; }
+.consequences { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; }
 .mentorship { padding: 14px; border-radius: 12px; background: var(--surface-2); }
 .mentorship .gap { gap: 14px; }
 .mentorship p { font-size: 12.5px; margin-top: 4px; color: var(--text-2); }

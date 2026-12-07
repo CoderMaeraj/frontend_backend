@@ -46,6 +46,10 @@ def create_app(config_class=Config):
     def not_allowed(_):
         return jsonify({"message": "Method not allowed"}), 405
 
+    @app.errorhandler(413)
+    def too_large(_):
+        return jsonify({"message": "The uploaded file is too large"}), 413
+
     @app.errorhandler(500)
     def server_error(_):
         return jsonify({"message": "Something went wrong on the server"}), 500

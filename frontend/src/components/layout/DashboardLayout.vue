@@ -80,7 +80,8 @@ import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   House, User, Search, Inbox, MessageSquare, BookOpen, Settings, LogOut, Menu, X, ChevronDown, Sparkles,
-  LayoutDashboard, CalendarDays, Users, NotebookPen, UserCheck, ChartBar, Flag, Briefcase, GraduationCap
+  LayoutDashboard, CalendarDays, Users, NotebookPen, UserCheck, ChartBar, Flag, Briefcase, GraduationCap,
+  HeartHandshake
 } from '@lucide/vue'
 import AppLogo from './AppLogo.vue'
 import UiAvatar from '@/components/ui/UiAvatar.vue'
@@ -98,6 +99,7 @@ const NAV = {
   student: [
     { to: '/student', label: 'Home', icon: House, exact: true },
     { to: '/student/profile', label: 'My Profile', icon: User },
+    { to: '/student/my-mentor', label: 'My Mentor', icon: HeartHandshake },
     { to: '/student/mentors', label: 'Find Mentors', icon: Search },
     { to: '/student/requests', label: 'My Requests', icon: Inbox },
     { to: '/student/messages', label: 'Messages', icon: MessageSquare },

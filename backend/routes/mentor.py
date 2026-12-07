@@ -3,6 +3,7 @@
 - Profile and availability: any mentor (pending/approved/rejected). Availability needs a complete profile.
 - Everything else (requests, mentees, messages, sessions, dashboard): approved mentors only.
 """
+import re
 from datetime import datetime
 
 from flask import Blueprint, current_app, g, jsonify
@@ -14,11 +15,12 @@ from models import (
     SessionStatus, SessionSummary, Student, db,
 )
 from routes.common import (
-    ApiError, active_mentee_count, active_mentorships_query, ago, career_goal_by_name, career_path_payload,
-    completed_session_count, fmt_date, fmt_range, json_body, latest_summary, linkedin_value, mentorship_progress,
-    message_payload, opt_int, opt_str, parse_display_date, parse_hhmm, fmt_hhmm, register_error_handler,
-    request_slot_label, session_when, skills_by_name, student_course, student_profile_payload, today_ist,
-    upcoming_session, utcnow,
+    MAX_END_REASON, active_mentee_count, active_mentorships_query, ago, ApiError, career_goal_by_name,
+    career_path_payload, completed_session_count, end_mentorship, fmt_date, fmt_hhmm, fmt_range, join_info,
+    json_body, latest_summary, linkedin_value, meeting_has_ended, meeting_payload, mentorship_progress,
+    message_payload, open_meeting_requests, opt_int, opt_str, parse_display_date, parse_hhmm,
+    register_error_handler, request_slot_label, session_when, skills_by_name, slot_is_taken, slot_label,
+    student_course, student_profile_payload, today_ist, upcoming_session, utcnow,
 )
 
 mentor_bp = Blueprint("mentor", __name__, url_prefix="/api/mentor")
@@ -30,6 +32,7 @@ MAX_CAREER_STEPS = 20
 MAX_RANGES_PER_DAY = 10
 MAX_ACTION_ITEMS = 20
 MAX_MESSAGE = 2000
+MEET_LINK_RE = re.compile(r"^https?://\S+$", re.I)
 
 
 def _me():
@@ -364,6 +367,16 @@ def _mentee_payload(ms):
         "lastNote": note.summary if note else None,
         "progress": mentorship_progress(ms),
         "startDate": ms.start_date.isoformat(),
+        "meetingRequests": [meeting_payload(s) for s in open_meeting_requests(ms)],  # waiting for this mentor
+        # next booked meeting that has not ended (with join times), or None
+        "nextMeeting": {**meeting_payload(nxt), **join_info(nxt)} if nxt else None,
+    }
+
+
+def _conversation_payload(ms):
+    return {
+        "mentee": _mentee_payload(ms),
+        "messages": [message_payload(x) for x in _thread(ms).order_by(Message.sent_date, Message.id)],
     }
 
 
@@ -383,6 +396,26 @@ def _own_mentorship(mentorship_id):
 def list_mentees():
     """GET /api/mentor/mentees -> { list, capacity }"""
     return jsonify({"list": [_mentee_payload(ms) for ms in _active_mentorships()], "capacity": _me().max_mentees})
+
+
+@mentor_bp.post("/mentees/<int:mentorship_id>/end")
+@approved_mentor_required
+def end_mentee(mentorship_id):
+    """POST /api/mentor/mentees/:id/end { reason? } -> { list, capacity }
+
+    Ends the mentorship with this mentee: upcoming meetings and meeting requests are cancelled,
+    the seat is freed, and the student sees who ended it (and the reason) under My Mentor.
+    """
+    data = json_body()
+    reason = opt_str(data, "reason", "Reason", MAX_END_REASON)
+    ms = db.session.get(Mentorship, mentorship_id)
+    if not ms or ms.mentor.mentor_id != _me().mentor_id:
+        raise ApiError("Mentee not found", 404)
+    if ms.status != MentorshipStatus.ACTIVE:
+        raise ApiError(f"This mentorship has already {ms.status.lower()}", 409)
+    end_mentorship(ms, Role.MENTOR, reason)
+    db.session.commit()
+    return jsonify({"list": [_mentee_payload(x) for x in _active_mentorships()], "capacity": _me().max_mentees})
 
 
 @mentor_bp.get("/dashboard")
@@ -451,7 +484,7 @@ def conversation(mentee_id):
     ms = _own_mentorship(mentee_id)
     _thread(ms).filter_by(sender=Role.STUDENT, is_read=False).update({"is_read": True})
     db.session.commit()
-    return jsonify({"mentee": _mentee_payload(ms), "messages": [message_payload(x) for x in _thread(ms).order_by(Message.sent_date, Message.id)]})
+    return jsonify(_conversation_payload(ms))
 
 
 @mentor_bp.post("/conversations/<int:mentee_id>/messages")
@@ -476,12 +509,20 @@ def _session_payload(s):
         "menteeId": s.mentorship_id,
         "mentee": s.student.user.name,
         "date": fmt_date(s.session_date),
+        "isoDate": s.session_date.isoformat(),
         "time": fmt_range(s.start_time, s.end_time),
+        "upcoming": s.session_date > today_ist(),  # notes/actions can only be added once it has taken place
         "title": summary.title if summary else None,
         "summary": summary.summary if summary else None,
         "status": s.status.capitalize(),
         "actionItems": [
-            {"id": a.id, "text": a.description, "done": a.status == ActionItemStatus.COMPLETED} for a in s.action_items
+            {
+                "id": a.id,
+                "text": a.description,
+                "status": a.status,
+                "done": a.status == ActionItemStatus.COMPLETED,
+            }
+            for a in sorted(s.action_items, key=lambda a: a.id)
         ],
     }
 
@@ -492,7 +533,11 @@ def list_sessions():
     """GET /api/mentor/sessions -> { list, mentees: [names], menteeOptions: [{ id, name }] }"""
     m = _me()
     sessions = (
-        MentorshipSessionHistory.query.filter_by(mentor_id=m.mentor_id)
+        MentorshipSessionHistory.query.filter(
+            MentorshipSessionHistory.mentor_id == m.mentor_id,
+            # requested/declined meetings never took place; they are handled in Messages
+            MentorshipSessionHistory.status.in_((*SessionStatus.SCHEDULED, SessionStatus.CANCELLED)),
+        )
         .order_by(MentorshipSessionHistory.session_date.desc(), MentorshipSessionHistory.start_time.desc())
         .all()
     )
@@ -502,6 +547,34 @@ def list_sessions():
         "mentees": [ms.student.user.name for ms in active],
         "menteeOptions": [{"id": ms.id, "name": ms.student.user.name} for ms in active],
     })
+
+
+def _parse_action_items(data):
+    """actionItems -> [(text, done)], blank items dropped."""
+    raw_items = data.get("actionItems") or []
+    if not isinstance(raw_items, list) or len(raw_items) > MAX_ACTION_ITEMS:
+        raise ApiError(f"actionItems must be a list of at most {MAX_ACTION_ITEMS} items")
+    items = []
+    for it in raw_items:
+        if not isinstance(it, dict):
+            raise ApiError("Each action item must be an object")
+        text = opt_str(it, "text", "Action item", 300)
+        done = it.get("done", False)
+        if not isinstance(done, bool):
+            raise ApiError("Action item done must be true or false")
+        if text:
+            items.append((text, done))
+    return items
+
+
+def _add_action_items(session, items):
+    now = utcnow()
+    for text, done in items:
+        session.action_items.append(ActionItem(
+            description=text,
+            status=ActionItemStatus.COMPLETED if done else ActionItemStatus.PENDING,
+            completed_at=now if done else None,
+        ))
 
 
 def _resolve_mentee(data):
@@ -545,19 +618,7 @@ def record_session():
         raise ApiError("You can only record sessions that have already taken place")
     title = opt_str(data, "title", "Title", 150)
     summary = opt_str(data, "summary", "Session summary", 500, required=True)
-    raw_items = data.get("actionItems") or []
-    if not isinstance(raw_items, list) or len(raw_items) > MAX_ACTION_ITEMS:
-        raise ApiError(f"actionItems must be a list of at most {MAX_ACTION_ITEMS} items")
-    items = []
-    for it in raw_items:
-        if not isinstance(it, dict):
-            raise ApiError("Each action item must be an object")
-        text = opt_str(it, "text", "Action item", 300)
-        done = it.get("done", False)
-        if not isinstance(done, bool):
-            raise ApiError("Action item done must be true or false")
-        if text:
-            items.append((text, done))
+    items = _parse_action_items(data)
 
     session = (
         MentorshipSessionHistory.query.filter_by(mentorship_id=ms.id, session_date=day, status=SessionStatus.BOOKED)
@@ -574,12 +635,120 @@ def record_session():
         )
         db.session.add(session)
     session.summaries.append(SessionSummary(user_id=g.user.user_id, session_date=day, title=title, summary=summary))
-    now = utcnow()
-    for text, done in items:
-        session.action_items.append(ActionItem(
-            description=text,
-            status=ActionItemStatus.COMPLETED if done else ActionItemStatus.PENDING,
-            completed_at=now if done else None,
-        ))
+    _add_action_items(session, items)
     db.session.commit()
     return jsonify(_session_payload(session)), 201
+
+
+@mentor_bp.put("/sessions/<int:session_id>")
+@approved_mentor_required
+def update_session(session_id):
+    """PUT /api/mentor/sessions/:id { title?, summary, actionItems?: [{ text, done }] }
+
+    For a meeting that was scheduled with an active mentee and has already taken place:
+    saves the session notes (replacing the previous ones) and assigns the new action items
+    (existing items are kept). The session is marked completed.
+    """
+    data = json_body()
+    session = db.session.get(MentorshipSessionHistory, session_id)
+    if (
+        not session or session.mentor_id != _me().mentor_id or session.status not in SessionStatus.SCHEDULED
+        or not session.mentorship or session.mentorship.status != MentorshipStatus.ACTIVE
+    ):
+        raise ApiError("Session not found", 404)
+    if session.session_date > today_ist():
+        raise ApiError("You can add notes and action items once the session has taken place")
+    title = opt_str(data, "title", "Title", 150)
+    summary = opt_str(data, "summary", "Session summary", 500, required=True)
+    items = _parse_action_items(data)
+    if len(session.action_items) + len(items) > MAX_ACTION_ITEMS:
+        raise ApiError(f"A session can have at most {MAX_ACTION_ITEMS} action items")
+
+    session.status = SessionStatus.COMPLETED
+    note = max(session.summaries, key=lambda x: x.id) if session.summaries else None
+    if note:
+        note.title, note.summary, note.user_id = title, summary, g.user.user_id
+    else:
+        session.summaries.append(SessionSummary(
+            user_id=g.user.user_id, session_date=session.session_date, title=title, summary=summary,
+        ))
+    _add_action_items(session, items)
+    db.session.commit()
+    return jsonify(_session_payload(session))
+
+
+# ---------------------------------------------------------------- meeting requests (from the chat)
+
+@mentor_bp.patch("/meetings/<int:meeting_id>")
+@approved_mentor_required
+def respond_meeting(meeting_id):
+    """PATCH /api/mentor/meetings/:id { status: 'accepted' | 'declined', link?, reason? } -> { mentee, messages }
+
+    Answers a mentee's meeting request. Accepting books the meeting (with an optional Google Meet
+    link); both answers are posted in the chat.
+    """
+    data = json_body()
+    status = data.get("status")
+    if not isinstance(status, str) or status.lower() not in ("accepted", "declined"):
+        raise ApiError("status must be 'accepted' or 'declined'")
+    status = status.lower()
+    link = opt_str(data, "link", "Meeting link", 255)
+    if link and not MEET_LINK_RE.match(link):
+        raise ApiError("Enter a valid meeting link (starting with http:// or https://)")
+    reason = opt_str(data, "reason", "Reason", 200)
+
+    meeting = db.session.get(MentorshipSessionHistory, meeting_id)
+    if not meeting or meeting.mentor_id != _me().mentor_id or not meeting.mentorship_id:
+        raise ApiError("Meeting request not found", 404)
+    ms = _own_mentorship(meeting.mentorship_id)
+    if meeting.status != SessionStatus.REQUESTED:
+        raise ApiError(f"This meeting request is already {meeting.status.lower()}", 409)
+    if meeting_has_ended(meeting):
+        raise ApiError("This meeting request has expired", 409)
+
+    label = f"{slot_label(meeting.session_date, meeting.start_time, meeting.end_time)} (IST)"
+    if status == "accepted":
+        if slot_is_taken(meeting.mentor_id, meeting.session_date, meeting.start_time, exclude_id=meeting.id):
+            raise ApiError("You already have a meeting in this slot", 409)
+        meeting.status = SessionStatus.BOOKED
+        meeting.google_meet_link = link
+        text = f"Meeting confirmed: {label}" + (f". Join here: {link}" if link else "")
+    else:
+        meeting.status = SessionStatus.DECLINED
+        text = f"Couldn't make the meeting on {label}" + (f": {reason}" if reason else "") + ". Please pick another slot."
+    db.session.add(Message(student_id=ms.student.student_id, mentor_id=ms.mentor.mentor_id, message=text, sender=Role.MENTOR))
+    db.session.commit()
+    return jsonify(_conversation_payload(ms))
+
+
+@mentor_bp.put("/meetings/<int:meeting_id>/link")
+@approved_mentor_required
+def set_meeting_link(meeting_id):
+    """PUT /api/mentor/meetings/:id/link { link: "https://..." | null } -> { mentee, messages }
+
+    Adds, changes or removes the join link of a booked meeting that has not ended yet.
+    The mentee is told in the chat.
+    """
+    data = json_body()
+    if "link" not in data:
+        raise ApiError("link is required (send null to remove it)")
+    link = opt_str(data, "link", "Meeting link", 255)
+    if link and not MEET_LINK_RE.match(link):
+        raise ApiError("Enter a valid meeting link (starting with http:// or https://)")
+
+    meeting = db.session.get(MentorshipSessionHistory, meeting_id)
+    if not meeting or meeting.mentor_id != _me().mentor_id or not meeting.mentorship_id:
+        raise ApiError("Meeting not found", 404)
+    ms = _own_mentorship(meeting.mentorship_id)
+    if meeting.status != SessionStatus.BOOKED:
+        raise ApiError("Links can only be set for booked meetings", 409)
+    if meeting_has_ended(meeting):
+        raise ApiError("This meeting has already ended", 409)
+
+    if link != meeting.google_meet_link:
+        label = f"{slot_label(meeting.session_date, meeting.start_time, meeting.end_time)} (IST)"
+        text = f"Meeting link for {label}: {link}" if link else f"Removed the meeting link for {label}"
+        meeting.google_meet_link = link
+        db.session.add(Message(student_id=ms.student.student_id, mentor_id=ms.mentor.mentor_id, message=text, sender=Role.MENTOR))
+        db.session.commit()
+    return jsonify(_conversation_payload(ms))

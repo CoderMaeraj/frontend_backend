@@ -7,6 +7,7 @@ fresh temporary SQLite database (seeded with career goals, skills and the admin 
     cd backend
     pytest tests/test_student_mentor_api.py -v
 """
+import io
 import json
 from datetime import timedelta
 
@@ -15,7 +16,8 @@ import pytest
 from app import create_app
 from config import Config
 from models import MentorshipSessionHistory, User, db
-from routes.common import fmt_date, today_ist
+from routes.account import AVATAR_PREFIX
+from routes.common import fmt_date, slot_label, today_ist
 from seed import seed
 
 PASSWORD = "secret123"
@@ -53,6 +55,7 @@ def app(tmp_path):
     class TestConfig(Config):
         TESTING = True
         SQLALCHEMY_DATABASE_URI = "sqlite:///" + str(tmp_path / "test.db")
+        UPLOAD_FOLDER = str(tmp_path / "uploads")
 
     application = create_app(TestConfig)
     with application.app_context():
@@ -692,6 +695,35 @@ def test_student_marks_past_session_complete(api, app):
     assert api.patch("/api/student/mentorship", s_token, {"completed": False}).status_code == 400
 
 
+def test_session_can_only_be_marked_complete_after_it_ends(api, app):
+    from datetime import time as dtime
+    s_token, _, _, mentee_id = matched_pair(api, app)
+    ms = api.get("/api/student/mentorship", s_token).get_json()
+    sid = ms["session"]["id"]
+    assert ms["canMarkComplete"] is False
+    assert api.patch("/api/student/mentorship", s_token, {"completed": True, "sessionId": sid}).status_code == 409
+
+    # today but still in progress: not yet (the old date-only rule allowed this)
+    _set_meeting(app, sid, today_ist(), dtime(0, 0), dtime(23, 59))
+    assert api.get("/api/student/mentorship", s_token).get_json()["canMarkComplete"] is False
+    r = api.patch("/api/student/mentorship", s_token, {"completed": True, "sessionId": sid})
+    assert r.status_code == 409 and "after it ends" in r.get_json()["message"]
+    assert api.patch("/api/student/mentorship", s_token, {"completed": True}).status_code == 409
+
+    # validation / ownership
+    assert api.patch("/api/student/mentorship", s_token, {"completed": True, "sessionId": "x"}).status_code == 400
+    assert api.patch("/api/student/mentorship", s_token, {"completed": True, "sessionId": 9999}).status_code == 404
+    other_s, _, _, _ = matched_pair(api, app, "Second Student", "Second Mentor")
+    assert api.patch("/api/student/mentorship", other_s, {"completed": True, "sessionId": sid}).status_code == 404
+
+    # once it has ended it can be marked complete, exactly once
+    _set_meeting(app, sid, today_ist() - timedelta(days=1), dtime(9, 0), dtime(10, 0))
+    assert api.get("/api/student/mentorship", s_token).get_json()["canMarkComplete"] is True
+    r = api.patch("/api/student/mentorship", s_token, {"completed": True, "sessionId": sid})
+    assert r.status_code == 200 and r.get_json()["completed"] is True and r.get_json()["canMarkComplete"] is False
+    assert api.patch("/api/student/mentorship", s_token, {"completed": True, "sessionId": sid}).status_code == 409
+
+
 def test_no_mentorship_returns_null(api):
     s_token, _ = api.student()
     r = api.get("/api/student/mentorship", s_token)
@@ -702,7 +734,7 @@ def test_no_mentorship_returns_null(api):
 def test_cannot_request_current_mentor_again(api, app):
     s_token, _, mentor_id, _ = matched_pair(api, app)
     r = api.post("/api/student/requests", s_token, {"mentorId": mentor_id, "goal": "Jobs"})
-    assert r.status_code == 409 and "already have an active mentorship" in r.get_json()["message"]
+    assert r.status_code == 409 and "already your mentor" in r.get_json()["message"]
 
 
 def test_deleted_availability_does_not_break_requests(api, app):
@@ -749,22 +781,19 @@ def test_options_come_from_database(api, app):
     assert api.get("/api/options").status_code == 401
 
 
-def test_update_account_name_and_email(api, app):
+def test_update_account_name_but_not_email(api, app):
     token, user = api.register("student", "Old Name")
-    r = api.patch("/api/account", token, {"name": "  New Name ", "email": "New.Email@Test.local"})
+    r = api.patch("/api/account", token, {"name": "  New Name "})
     body = r.get_json()["user"]
-    assert r.status_code == 200 and body["name"] == "New Name" and body["email"] == "new.email@test.local"
+    assert r.status_code == 200 and body["name"] == "New Name" and body["email"] == user["email"]
     assert no_secrets(r)
-    # the new email works for login, the old one does not
-    assert api.post("/api/auth/login", body={"email": "new.email@test.local", "password": PASSWORD}).status_code == 200
-    assert api.post("/api/auth/login", body={"email": user["email"], "password": PASSWORD}).status_code == 401
+    # the email is the login id and cannot be changed (sending the current one is fine)
+    assert api.patch("/api/account", token, {"email": "new.email@test.local"}).status_code == 400
+    assert api.patch("/api/account", token, {"email": user["email"].upper()}).status_code == 200
+    assert api.post("/api/auth/login", body={"email": user["email"], "password": PASSWORD}).status_code == 200
     # validation
-    other_token, other = api.register("mentor", "Other Person")
-    assert api.patch("/api/account", token, {"email": other["email"]}).status_code == 409
-    assert api.patch("/api/account", token, {"email": "not-an-email"}).status_code == 400
     assert api.patch("/api/account", token, {"name": ""}).status_code == 400
     assert api.patch("/api/account", token, {"name": "x" * 121}).status_code == 400
-    assert api.patch("/api/account", token, {"email": "new.email@test.local"}).status_code == 200  # own email
     assert api.patch("/api/account", api.admin(app), {"name": "Boss"}).status_code == 403
 
 
@@ -779,3 +808,301 @@ def test_change_password(api, app):
     assert api.post("/api/auth/login", body={"email": user["email"], "password": PASSWORD}).status_code == 401
     assert api.post("/api/auth/login", body={"email": user["email"], "password": "brandnew1"}).status_code == 200
     assert api.put("/api/account/password", api.admin(app), {"currentPassword": "x", "newPassword": "yyyyyy"}).status_code == 403
+
+
+# ---------------------------------------------------------------- profile photo
+
+PNG = bytes.fromhex("89504e470d0a1a0a") + b"rest-of-image"
+
+
+def upload(api, token, data, filename="me.png"):
+    return api.c.post("/api/account/photo", headers=api._h(token), content_type="multipart/form-data",
+                      data={"photo": (io.BytesIO(data), filename)})
+
+
+def test_every_role_can_upload_and_remove_a_photo(api, app):
+    s_token, _ = api.register("student", "Photo Student")
+    m_token, _ = api.register("mentor", "Photo Mentor")
+    for token in (s_token, m_token, api.admin(app)):
+        r = upload(api, token, PNG)
+        assert r.status_code == 200, r.get_json()
+        photo = r.get_json()["user"]["avatar"]
+        assert photo.startswith(AVATAR_PREFIX) and photo.endswith(".png")
+        served = api.get("/api/" + photo)
+        assert served.status_code == 200 and served.data == PNG
+        served.close()
+        assert api.get("/api/auth/me", token).get_json()["user"]["avatar"] == photo
+
+        # replacing deletes the old file
+        new = upload(api, token, bytes.fromhex("ffd8ffe0") + b"jpeg", "x.jpg").get_json()["user"]["avatar"]
+        assert new.endswith(".jpg") and api.get("/api/" + photo).status_code == 404
+
+        r = api.c.delete("/api/account/photo", headers=api._h(token))
+        assert r.status_code == 200 and r.get_json()["user"]["avatar"] is None
+        assert api.get("/api/" + new).status_code == 404
+
+
+def test_photo_upload_validation(api, app):
+    token, _ = api.register("student", "Bad Photo")
+    assert upload(api, token, b"<script>alert(1)</script>", "evil.png").status_code == 400  # not an image
+    assert upload(api, token, b"").status_code == 400
+    assert upload(api, token, PNG + b"0" * app.config["MAX_PHOTO_BYTES"]).status_code == 400  # too big
+    assert api.c.post("/api/account/photo", headers=api._h(token)).status_code == 400  # no file
+    assert upload(api, None, PNG).status_code == 401
+    assert api.get("/api/uploads/avatars/../../test.db").status_code == 404
+
+
+# ---------------------------------------------------------------- actions for a scheduled meeting
+
+def test_mentor_adds_actions_to_a_scheduled_meeting(api, app):
+    s_token, m_token, _, mentee_id = matched_pair(api, app)
+    session = api.get("/api/mentor/sessions", m_token).get_json()["list"][0]
+    assert session["menteeId"] == mentee_id and session["upcoming"] is True and session["actionItems"] == []
+    body = {"title": "Kick-off", "summary": "Set goals.", "actionItems": [{"text": "Draft resume"}]}
+
+    # not before the meeting has taken place
+    assert api.put(f"/api/mentor/sessions/{session['id']}", m_token, body).status_code == 400
+    with app.app_context():
+        db.session.get(MentorshipSessionHistory, session["id"]).session_date = today_ist() - timedelta(days=1)
+        db.session.commit()
+
+    r = api.put(f"/api/mentor/sessions/{session['id']}", m_token, body)
+    s = r.get_json()
+    assert r.status_code == 200 and s["status"] == "Completed" and s["upcoming"] is False
+    assert s["title"] == "Kick-off" and [a["text"] for a in s["actionItems"]] == ["Draft resume"]
+
+    # a second save edits the notes and keeps the earlier actions
+    r = api.put(f"/api/mentor/sessions/{session['id']}", m_token,
+                {"title": "Kick-off", "summary": "Set goals and timeline.", "actionItems": [{"text": "Apply to 2 jobs", "done": False}]})
+    s = r.get_json()
+    assert s["summary"] == "Set goals and timeline."
+    assert [(a["text"], a["status"]) for a in s["actionItems"]] == [("Draft resume", "Pending"), ("Apply to 2 jobs", "Pending")]
+    with app.app_context():
+        assert len(db.session.get(MentorshipSessionHistory, session["id"]).summaries) == 1
+    assert [i["text"] for i in api.get("/api/student/mentorship", s_token).get_json()["actionItems"]] == ["Draft resume", "Apply to 2 jobs"]
+
+    # validation and ownership
+    assert api.put(f"/api/mentor/sessions/{session['id']}", m_token, {"summary": ""}).status_code == 400
+    assert api.put(f"/api/mentor/sessions/{session['id']}", m_token, {"summary": "x", "actionItems": [{"text": "x"}] * 19}).status_code == 400
+    assert api.put("/api/mentor/sessions/9999", m_token, body).status_code == 404
+    other_m, _ = api.mentor(app, "Other Mentor")
+    assert api.put(f"/api/mentor/sessions/{session['id']}", other_m, body).status_code == 404
+    assert api.put(f"/api/mentor/sessions/{session['id']}", s_token, body).status_code == 403
+
+
+# ---------------------------------------------------------------- meeting requests from the chat
+
+def fmt_slot(m):
+    return slot_label(m.session_date, m.start_time, m.end_time)
+
+
+def finish_first_meeting(app, mentee_id):
+    """matched_pair books a meeting ahead; mark it as having taken place (yesterday, completed)."""
+    with app.app_context():
+        m = MentorshipSessionHistory.query.filter_by(mentorship_id=mentee_id).one()
+        m.session_date, m.status = today_ist() - timedelta(days=1), "COMPLETED"
+        db.session.commit()
+
+
+def test_current_mentor_is_flagged_and_cannot_be_requested_again(api, app):
+    s_token, _, mentor_id, _ = matched_pair(api, app)
+    _, other_id = api.mentor(app, "Other Mentor")
+    cards = {c["id"]: c for c in api.get("/api/mentors", s_token).get_json()}
+    assert cards[mentor_id]["isMyMentor"] is True and cards[other_id]["isMyMentor"] is False
+    assert api.get(f"/api/mentors/{mentor_id}", s_token).get_json()["isMyMentor"] is True
+    r = api.post("/api/student/requests", s_token, {"mentorId": mentor_id, "goal": "Jobs"})
+    assert r.status_code == 409 and "chat" in r.get_json()["message"]
+
+
+def test_student_requests_meeting_and_mentor_accepts(api, app):
+    s_token, m_token, mentor_id, mentee_id = matched_pair(api, app)
+    ms = api.get("/api/student/mentorship", s_token).get_json()
+    booked_slot = api.get(f"/api/mentors/{mentor_id}", s_token).get_json()["slots"]
+    assert ms["meetingRequests"] == [] and ms["slots"] == booked_slot
+    slot = ms["slots"][0]
+
+    # no new request while the first meeting is still ahead
+    assert ms["hasUpcomingMeeting"] is True
+    r = api.post("/api/student/mentorship/meetings", s_token, {"slot": slot})
+    assert r.status_code == 409 and "already have a meeting scheduled" in r.get_json()["message"]
+    finish_first_meeting(app, mentee_id)
+    assert api.get("/api/student/mentorship", s_token).get_json()["hasUpcomingMeeting"] is False
+
+    r = api.post("/api/student/mentorship/meetings", s_token, {"slot": slot})
+    assert r.status_code == 201, r.get_json()
+    body = r.get_json()
+    req = body["meetingRequests"][0]
+    assert req["status"] == "requested" and req["slot"] == slot
+    assert slot not in body["slots"]  # the requested slot is held
+    assert body["messages"][-1]["text"].startswith("Requested a meeting:")
+    # requests are not sessions yet
+    assert body["session"]["status"] == "completed" and body["session"]["id"] != req["id"]
+    assert all(s["id"] != req["id"] for s in api.get("/api/mentor/sessions", m_token).get_json()["list"])
+    # only one pending request at a time
+    assert api.post("/api/student/mentorship/meetings", s_token, {"slot": body["slots"][0]}).status_code == 409
+
+    # mentor sees it with the mentee and accepts it with a link
+    convo = api.get(f"/api/mentor/conversations/{mentee_id}", m_token).get_json()
+    assert [m["id"] for m in convo["mentee"]["meetingRequests"]] == [req["id"]]
+    assert api.patch(f"/api/mentor/meetings/{req['id']}", m_token, {"status": "accepted", "link": "not a link"}).status_code == 400
+    other_m, _ = api.mentor(app, "Other Mentor")
+    assert api.patch(f"/api/mentor/meetings/{req['id']}", other_m, {"status": "accepted"}).status_code == 404
+    r = api.patch(f"/api/mentor/meetings/{req['id']}", m_token, {"status": "accepted", "link": "https://meet.google.com/abc-defg-hij"})
+    assert r.status_code == 200 and r.get_json()["mentee"]["meetingRequests"] == []
+    assert r.get_json()["messages"][-1]["text"].startswith("Meeting confirmed:")
+    assert api.patch(f"/api/mentor/meetings/{req['id']}", m_token, {"status": "declined"}).status_code == 409
+
+    meetings = [s for s in api.get("/api/mentor/sessions", m_token).get_json()["list"] if s["menteeId"] == mentee_id]
+    assert sorted(s["status"] for s in meetings) == ["Booked", "Completed"]
+    ms = api.get("/api/student/mentorship", s_token).get_json()
+    assert ms["meetingRequests"] == [] and slot not in ms["slots"]
+    # the newly booked meeting blocks further requests until it has taken place
+    assert ms["hasUpcomingMeeting"] is True and ms["session"]["id"] == req["id"]
+    assert api.post("/api/student/mentorship/meetings", s_token, {"slot": ms["slots"][0]}).status_code == 409
+    with app.app_context():
+        assert db.session.get(MentorshipSessionHistory, req["id"]).google_meet_link == "https://meet.google.com/abc-defg-hij"
+
+
+def test_meeting_request_decline_withdraw_and_validation(api, app):
+    s_token, m_token, _, mentee_id = matched_pair(api, app)
+    finish_first_meeting(app, mentee_id)
+    slots = api.get("/api/student/mentorship", s_token).get_json()["slots"]
+    assert api.post("/api/student/mentorship/meetings", s_token, {}).status_code == 400
+    assert api.post("/api/student/mentorship/meetings", s_token, {"slot": "someday"}).status_code == 400
+
+    # decline: the student sees it and can ask again
+    req = api.post("/api/student/mentorship/meetings", s_token, {"slot": slots[0]}).get_json()["meetingRequests"][0]
+    r = api.patch(f"/api/mentor/meetings/{req['id']}", m_token, {"status": "declined", "reason": "Travelling"})
+    assert r.status_code == 200 and "Travelling" in r.get_json()["messages"][-1]["text"]
+    ms = api.get("/api/student/mentorship", s_token).get_json()
+    assert [(m["id"], m["status"]) for m in ms["meetingRequests"]] == [(req["id"], "declined")]
+    assert slots[0] in ms["slots"]  # the slot is free again
+
+    # withdraw
+    req = api.post("/api/student/mentorship/meetings", s_token, {"slot": slots[1]}).get_json()["meetingRequests"]
+    pending = next(m for m in req if m["status"] == "requested")
+    assert api.patch(f"/api/student/mentorship/meetings/{pending['id']}/cancel", s_token).status_code == 200
+    assert api.patch(f"/api/student/mentorship/meetings/{pending['id']}/cancel", s_token).status_code == 409
+    assert api.patch(f"/api/mentor/meetings/{pending['id']}", m_token, {"status": "accepted"}).status_code == 409
+    other_s, _ = api.student("Other Student")
+    assert api.post("/api/student/mentorship/meetings", other_s, {"slot": slots[0]}).status_code == 409  # no mentor
+    assert api.patch(f"/api/student/mentorship/meetings/{req[0]['id']}/cancel", other_s).status_code == 404
+    # a requested meeting cannot get notes/actions
+    assert api.put(f"/api/mentor/sessions/{pending['id']}", m_token, {"summary": "x"}).status_code == 404
+
+
+# ---------------------------------------------------------------- joining a booked meeting
+
+def _set_meeting(app, meeting_id, day, start, end):
+    with app.app_context():
+        m = db.session.get(MentorshipSessionHistory, meeting_id)
+        m.session_date, m.start_time, m.end_time = day, start, end
+        db.session.commit()
+
+
+def test_mentor_sees_next_meeting_with_join_window_and_sets_link(api, app):
+    from datetime import datetime, time as dtime
+    s_token, m_token, _, mentee_id = matched_pair(api, app)
+    nxt = api.get(f"/api/mentor/conversations/{mentee_id}", m_token).get_json()["mentee"]["nextMeeting"]
+    assert nxt["status"] == "booked" and nxt["link"] is None
+    starts, join_from = datetime.fromisoformat(nxt["startsAt"]), datetime.fromisoformat(nxt["joinFrom"])
+    assert (starts - join_from).total_seconds() == 600 and nxt["startsAt"].endswith("+05:30")
+    assert datetime.fromisoformat(nxt["endsAt"]) > starts
+
+    url = f"/api/mentor/meetings/{nxt['id']}/link"
+    assert api.put(url, m_token, {"link": "javascript:alert(1)"}).status_code == 400
+    assert api.put(url, m_token, {}).status_code == 400
+    other_m, _ = api.mentor(app, "Other Mentor")
+    assert api.put(url, other_m, {"link": "https://meet.google.com/x"}).status_code == 404
+    r = api.put(url, m_token, {"link": "https://meet.google.com/abc-defg-hij"})
+    body = r.get_json()
+    assert r.status_code == 200 and body["mentee"]["nextMeeting"]["link"] == "https://meet.google.com/abc-defg-hij"
+    assert body["messages"][-1]["text"].startswith("Meeting link for")
+    count = len(body["messages"])
+    assert len(api.put(url, m_token, {"link": "https://meet.google.com/abc-defg-hij"}).get_json()["messages"]) == count  # unchanged: no message
+    assert api.get("/api/student/mentorship", s_token).get_json()["session"]["link"] == "https://meet.google.com/abc-defg-hij"
+    r = api.put(url, m_token, {"link": None})
+    assert r.get_json()["mentee"]["nextMeeting"]["link"] is None and r.get_json()["messages"][-1]["text"].startswith("Removed")
+
+    # a meeting in progress today is still the next one; once it has ended it is not
+    _set_meeting(app, nxt["id"], today_ist(), dtime(0, 0), dtime(23, 59))
+    assert api.get(f"/api/mentor/conversations/{mentee_id}", m_token).get_json()["mentee"]["nextMeeting"]["id"] == nxt["id"]
+    _set_meeting(app, nxt["id"], today_ist() - timedelta(days=1), dtime(9, 0), dtime(10, 0))
+    assert api.get(f"/api/mentor/conversations/{mentee_id}", m_token).get_json()["mentee"]["nextMeeting"] is None
+    assert api.put(url, m_token, {"link": "https://meet.google.com/x"}).status_code == 409  # ended
+    student_session = api.get("/api/student/mentorship", s_token).get_json()["session"]
+    assert student_session["id"] == nxt["id"] and student_session["joinFrom"]  # shown as the latest session
+
+
+# ---------------------------------------------------------------- my mentor / ending a mentorship
+
+def test_student_sees_and_ends_mentorship(api, app):
+    s_token, m_token, mentor_id, mentee_id = matched_pair(api, app)
+    mine = api.get("/api/student/my-mentors", s_token).get_json()
+    assert mine["past"] == [] and len(mine["active"]) == 1
+    entry = mine["active"][0]
+    assert entry["mentorshipId"] == mentee_id and entry["mentor"]["id"] == mentor_id and entry["status"] == "active"
+    assert entry["goal"] == "Jobs" and entry["nextMeeting"]["status"] == "booked" and entry["sessionsCompleted"] == 0
+
+    # a pending meeting request is cancelled too (inserted directly: the booked meeting blocks new requests)
+    booked_id = entry["nextMeeting"]["id"]
+    with app.app_context():
+        booked = db.session.get(MentorshipSessionHistory, booked_id)
+        later = MentorshipSessionHistory(
+            mentorship_id=mentee_id, student_id=booked.student_id, mentor_id=booked.mentor_id,
+            session_date=booked.session_date + timedelta(days=7), start_time=booked.start_time,
+            end_time=booked.end_time, status="REQUESTED",
+        )
+        db.session.add(later)
+        db.session.commit()
+        req_id = later.id
+        slot = fmt_slot(later)
+
+    # validation / ownership
+    other_s, _ = api.student("Other Student")
+    assert api.post(f"/api/student/mentorships/{mentee_id}/end", other_s, {}).status_code == 404
+    assert api.post("/api/student/mentorships/9999/end", s_token, {}).status_code == 404
+    assert api.post(f"/api/student/mentorships/{mentee_id}/end", s_token, {"reason": "x" * 301}).status_code == 400
+    assert api.post(f"/api/student/mentorships/{mentee_id}/end", m_token, {}).status_code == 403
+
+    r = api.post(f"/api/student/mentorships/{mentee_id}/end", s_token, {"reason": "Got the internship"})
+    body = r.get_json()
+    assert r.status_code == 200 and body["active"] == []
+    assert body["past"][0]["status"] == "ended" and body["past"][0]["endDate"] == fmt_date(today_ist())
+    assert body["past"][0]["nextMeeting"] is None
+    assert api.post(f"/api/student/mentorships/{mentee_id}/end", s_token, {}).status_code == 409
+
+    with app.app_context():
+        assert db.session.get(MentorshipSessionHistory, booked_id).status == "CANCELLED"
+        assert db.session.get(MentorshipSessionHistory, req_id).status == "CANCELLED"
+    # the student has no active mentorship and can request this mentor again; the mentor's seat is free
+    assert api.get("/api/student/mentorship", s_token).get_json() is None
+    assert api.get(f"/api/mentors/{mentor_id}", s_token).get_json()["isMyMentor"] is False
+    assert slot in api.get(f"/api/mentors/{mentor_id}", s_token).get_json()["slots"]
+    assert api.get("/api/mentor/mentees", m_token).get_json()["list"] == []
+    assert api.get(f"/api/mentor/conversations/{mentee_id}", m_token).status_code == 404
+    assert api.post("/api/student/requests", s_token, {"mentorId": mentor_id, "goal": "Jobs"}).status_code == 201
+
+
+def test_mentor_ends_mentorship_with_a_mentee(api, app):
+    s_token, m_token, mentor_id, mentee_id = matched_pair(api, app)
+    booked_id = api.get("/api/mentor/mentees", m_token).get_json()["list"][0]["nextMeeting"]["id"]
+    other_m, _ = api.mentor(app, "Other Mentor")
+    assert api.post(f"/api/mentor/mentees/{mentee_id}/end", other_m, {}).status_code == 404
+    assert api.post("/api/mentor/mentees/9999/end", m_token, {}).status_code == 404
+    assert api.post(f"/api/mentor/mentees/{mentee_id}/end", m_token, {"reason": "x" * 301}).status_code == 400
+    assert api.post(f"/api/mentor/mentees/{mentee_id}/end", s_token, {}).status_code == 403
+
+    r = api.post(f"/api/mentor/mentees/{mentee_id}/end", m_token, {"reason": "Moving abroad"})
+    assert r.status_code == 200 and r.get_json() == {"list": [], "capacity": 3}
+    assert api.post(f"/api/mentor/mentees/{mentee_id}/end", m_token, {}).status_code == 409
+    with app.app_context():
+        assert db.session.get(MentorshipSessionHistory, booked_id).status == "CANCELLED"
+
+    # the student sees who ended it and why; they no longer have an active mentor
+    mine = api.get("/api/student/my-mentors", s_token).get_json()
+    assert mine["active"] == []
+    past = mine["past"][0]
+    assert (past["status"], past["endedBy"], past["endReason"]) == ("ended", "mentor", "Moving abroad")
+    assert api.get("/api/student/mentorship", s_token).get_json() is None
+    assert api.post(f"/api/student/mentorships/{mentee_id}/end", s_token, {}).status_code == 409

@@ -31,7 +31,9 @@
                 <b class="small truncate">{{ c.mentee.name }}</b>
                 <span class="tiny muted nowrap">{{ c.lastMessage?.time }}</span>
               </div>
-              <p class="tiny muted truncate">
+              <p v-if="c.mentee.meetingRequests?.length" class="tiny meet-flag"><CalendarClock /> Meeting request</p>
+              <p v-else-if="['live', 'nolink'].includes(joinStatus(c.mentee.nextMeeting, now).state)" class="tiny meet-flag live"><Video /> Meeting live now</p>
+              <p v-else class="tiny muted truncate">
                 <template v-if="c.lastMessage">{{ c.lastMessage.from === 'mentor' ? 'You: ' : '' }}{{ c.lastMessage.text }}</template>
                 <template v-else>No messages yet</template>
               </p>
@@ -53,6 +55,56 @@
           </div>
           <StatusBadge status="active" />
           <RouterLink to="/mentor/sessions" class="btn btn-outline btn-sm"><CalendarDays /> Sessions</RouterLink>
+        </div>
+
+        <!-- Meeting requests sent by the mentee from their chat -->
+        <div v-for="mr in chat.mentee.meetingRequests" :key="mr.id" class="card meet-req">
+          <div class="flex items-center gap-3 wrap">
+            <span class="icon-box"><CalendarClock /></span>
+            <div class="grow">
+              <b class="small">{{ chat.mentee.name.split(' ')[0] }} requested a meeting</b>
+              <p class="small muted">{{ mr.date }} · {{ mr.time }}</p>
+            </div>
+          </div>
+          <div class="meet-actions mt-3">
+            <input v-model="meetLink[mr.id]" class="input sm grow" placeholder="Google Meet link (optional)" />
+            <button type="button" class="btn btn-success btn-sm" :disabled="meetBusy" @click="answer(mr, 'accepted')"><Check /> Accept</button>
+            <button type="button" class="btn btn-danger-outline btn-sm" :disabled="meetBusy" @click="answer(mr, 'declined')">Decline</button>
+          </div>
+        </div>
+
+        <!-- Next booked meeting: join it and manage its link -->
+        <div v-if="next" class="card next-meet" :class="{ live: ['live', 'nolink'].includes(join.state) }">
+          <div class="flex items-center gap-3 wrap">
+            <span class="icon-box"><Video /></span>
+            <div class="grow min0">
+              <div class="flex items-center gap-2 wrap">
+                <b class="small">{{ join.state === 'ended' ? 'Last meeting' : 'Next meeting' }}</b>
+                <span v-if="['live', 'nolink'].includes(join.state)" class="badge badge-success">Live now</span>
+              </div>
+              <p class="small muted">{{ next.date }} · {{ next.time }}</p>
+            </div>
+            <a v-if="join.state === 'live'" :href="join.link" target="_blank" rel="noopener noreferrer" class="btn btn-primary btn-sm">Join meeting <ExternalLink /></a>
+            <button v-else-if="join.state !== 'ended'" type="button" class="btn btn-primary btn-sm" disabled :title="joinHint">Join meeting</button>
+          </div>
+
+          <p class="tiny muted mt-2">{{ joinHint }}</p>
+
+          <template v-if="join.state !== 'ended'">
+            <div v-if="editingLink || !next.link" class="meet-actions mt-3">
+              <input v-model.trim="linkDraft" class="input sm grow" type="url" placeholder="https://meet.google.com/..." @keydown.enter.prevent="saveLink" />
+              <button type="button" class="btn btn-outline btn-sm" :disabled="linkBusy || !linkDraft || linkDraft === next.link" @click="saveLink">
+                <span v-if="linkBusy" class="spinner" /><template v-else>{{ next.link ? 'Save link' : 'Add link' }}</template>
+              </button>
+              <button v-if="editingLink" type="button" class="btn btn-ghost btn-sm" :disabled="linkBusy" @click="editingLink = false">Cancel</button>
+            </div>
+            <div v-else class="link-row mt-3">
+              <Link2 /><span class="tiny truncate grow">{{ next.link }}</span>
+              <button type="button" class="link-btn tiny" :disabled="linkBusy" @click="startEdit">Edit</button>
+              <button type="button" class="link-btn tiny danger" :disabled="linkBusy" @click="removeLink">Remove</button>
+            </div>
+          </template>
+          <RouterLink v-else to="/mentor/sessions" class="link-btn small mt-2">Add notes and action items in Sessions</RouterLink>
         </div>
 
         <div class="card facts">
@@ -90,7 +142,8 @@
 <script setup>
 import { ref, computed, watch, onMounted, nextTick } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { Search, ArrowLeft, CalendarDays, Target, TrendingUp, SendHorizontal } from '@lucide/vue'
+import { Search, ArrowLeft, CalendarDays, Target, TrendingUp, SendHorizontal, CalendarClock, Check, Video, ExternalLink, Link2 } from '@lucide/vue'
+import { useNow, joinStatus, safeLink } from '@/composables/useMeetingJoin'
 import UiAvatar from '@/components/ui/UiAvatar.vue'
 import StatusBadge from '@/components/ui/StatusBadge.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
@@ -145,6 +198,72 @@ function scrollDown(smooth = true) {
   nextTick(() => { if (scroller.value) scroller.value.scrollTo({ top: scroller.value.scrollHeight, behavior: smooth ? 'smooth' : 'auto' }) })
 }
 
+// Next booked meeting: Join opens 10 min before the start and closes at the end (clock ticks while open)
+const now = useNow()
+const next = computed(() => chat.value?.mentee.nextMeeting || null)
+const join = computed(() => joinStatus(next.value, now.value))
+const joinHint = computed(() => {
+  const first = chat.value?.mentee.name.split(' ')[0] || 'your mentee'
+  switch (join.value.state) {
+    case 'early': return `${join.value.text}. You can join from 10 minutes before the start.` + (join.value.link ? '' : ` Add a link so you and ${first} can join.`)
+    case 'nolink': return `${join.value.text}. Add a meeting link so you and ${first} can join.`
+    case 'live': return `${join.value.text}.`
+    case 'ended': return 'This meeting has ended.'
+    default: return ''
+  }
+})
+const editingLink = ref(false)
+const linkDraft = ref('')
+const linkBusy = ref(false)
+watch(() => next.value?.id, () => { editingLink.value = false; linkDraft.value = next.value?.link || '' })
+
+function startEdit() { linkDraft.value = next.value.link || ''; editingLink.value = true }
+
+function applyConversation(res) {
+  chat.value = res
+  const c = convos.value?.find((x) => String(x.mentee.id) === String(res.mentee.id))
+  if (c) { c.mentee = res.mentee; c.lastMessage = res.messages.at(-1) || c.lastMessage }
+  scrollDown()
+}
+
+async function updateLink(link, okMsg) {
+  linkBusy.value = true
+  try {
+    applyConversation(await mentorApi.setMeetingLink(next.value.id, link))
+    editingLink.value = false
+    linkDraft.value = next.value?.link || ''
+    toast.success(okMsg)
+  } catch (e) {
+    toast.error(e.message)
+    if (e.status === 409 || e.status === 404) loadChat(activeId.value) // meeting ended or changed meanwhile
+  } finally {
+    linkBusy.value = false
+  }
+}
+function saveLink() {
+  if (!linkDraft.value) return
+  if (!safeLink(linkDraft.value)) return toast.error('Enter a valid link starting with https://')
+  updateLink(linkDraft.value, 'Meeting link saved and shared in the chat')
+}
+function removeLink() { updateLink(null, 'Meeting link removed') }
+
+// Answering a mentee's meeting request (accept books it; both answers are posted in the chat)
+const meetLink = ref({})
+const meetBusy = ref(false)
+async function answer(mr, status) {
+  meetBusy.value = true
+  try {
+    const link = (meetLink.value[mr.id] || '').trim()
+    const res = await mentorApi.respondMeeting(mr.id, status, status === 'accepted' && link ? { link } : {})
+    applyConversation(res)
+    toast.success(status === 'accepted' ? 'Meeting booked' : 'Meeting request declined')
+  } catch (e) {
+    toast.error(e.message)
+  } finally {
+    meetBusy.value = false
+  }
+}
+
 function updatePreview(id, msg) {
   const c = convos.value?.find((x) => String(x.mentee.id) === String(id))
   if (c) c.lastMessage = msg
@@ -180,6 +299,16 @@ async function send() {
 .center { text-align: center; }
 .mentee-head { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
 .back { display: none; }
+.meet-req { border-color: var(--primary-100); background: #fdfaf4; }
+.meet-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.input.sm { height: 34px; font-size: 13px; min-width: 200px; }
+.meet-flag { display: flex; align-items: center; gap: 4px; color: var(--primary-text); font-weight: 650; }
+.meet-flag svg { width: 12px; height: 12px; }
+.meet-flag.live { color: var(--success); }
+.next-meet.live { border-color: var(--success); box-shadow: 0 0 0 3px rgba(46, 125, 50, 0.08); }
+.link-row { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 10px; min-width: 0; }
+.link-row svg { width: 14px; height: 14px; color: var(--muted); flex-shrink: 0; }
+.link-btn.danger { color: var(--danger); }
 .facts { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
 .lbl { display: flex; align-items: center; gap: 6px; font-size: 11.5px; font-weight: 650; color: var(--muted); }
 .lbl svg { width: 13px; height: 13px; color: var(--primary); }

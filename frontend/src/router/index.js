@@ -20,6 +20,7 @@ const routes = [
     children: [
       { path: '', name: 'student-home', component: () => import('@/views/student/StudentHome.vue'), meta: { title: 'Home' } },
       { path: 'profile', name: 'student-profile', component: () => import('@/views/student/StudentProfile.vue'), meta: { title: 'My Profile' } },
+      { path: 'my-mentor', name: 'my-mentor', component: () => import('@/views/student/MyMentor.vue'), meta: { title: 'My Mentor' } },
       { path: 'mentors', name: 'find-mentors', component: () => import('@/views/student/FindMentors.vue'), meta: { title: 'Find Mentors' } },
       { path: 'mentors/:id', name: 'mentor-detail', component: () => import('@/views/student/MentorDetail.vue'), meta: { title: 'Mentor' } },
       { path: 'mentors/:id/request', name: 'send-request', component: () => import('@/views/student/SendRequest.vue'), meta: { title: 'Send Request' } },

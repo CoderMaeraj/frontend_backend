@@ -5,14 +5,16 @@ from flask import Blueprint, current_app, g, jsonify, request
 from auth_utils import profile_completion, roles_required
 from models import (
     ACADEMIC_LEVELS, DAYS_OF_WEEK, AccountStatus, ActionItem, ActionItemStatus, Mentor, MentorAvailability,
-    MentoringRequest, Mentorship, MentorshipSessionHistory, Message, RequestStatus, Role, SessionStatus,
+    MentoringRequest, Mentorship, MentorshipSessionHistory, MentorshipStatus, Message, RequestStatus, Role,
+    SessionStatus,
     StudentSkill, User, db,
 )
 from routes.common import (
-    ApiError, accepting_requests, active_mentorships_query, career_goal_by_name, fmt_date, fmt_day_date,
-    fmt_range, json_body, latest_summary, linkedin_value, mentor_brief, mentor_card,
-    mentor_is_discoverable, message_payload, opt_str, parse_slot_label, register_error_handler,
-    request_slot_label, skills_by_name, today_ist, upcoming_session, utcnow,
+    MAX_END_REASON, accepting_requests, active_mentorships_query, ApiError, career_goal_by_name, end_mentorship,
+    fmt_date, fmt_day_date, fmt_range, fmt_time, join_info, json_body, latest_summary, linkedin_value,
+    meeting_has_ended, meeting_payload, mentor_brief, mentor_card, mentor_is_discoverable, message_payload,
+    now_ist, open_meeting_requests, opt_str, parse_slot_label, register_error_handler, request_slot_label,
+    skills_by_name, slot_is_taken, slot_label, today_ist, upcoming_session, upcoming_slots, utcnow,
 )
 
 student_bp = Blueprint("student", __name__, url_prefix="/api")
@@ -219,7 +221,9 @@ def send_request():
     if MentoringRequest.query.filter_by(student_id=student.student_id, status=RequestStatus.PENDING).first():
         raise ApiError("You can have only one active request at a time", 409)
     if active_mentorships_query(mentor_id=mentor.mentor_id, student_id=student.student_id).first():
-        raise ApiError("You already have an active mentorship with this mentor", 409)
+        raise ApiError(
+            "This mentor is already your mentor. Request a meeting from your chat instead.", 409
+        )
     if not accepting_requests(mentor):
         raise ApiError("This mentor is not accepting requests right now", 409)
     slot, slot_date = _resolve_slot(mentor, data.get("slot"))
@@ -260,9 +264,12 @@ def _current_mentorship():
 
 
 def _display_session(ms):
-    """The next booked session, otherwise the most recent session of any status."""
+    """The next booked session, otherwise the most recent booked/completed one (requests are not sessions yet)."""
     return upcoming_session(ms) or (
-        MentorshipSessionHistory.query.filter_by(mentorship_id=ms.id)
+        MentorshipSessionHistory.query.filter(
+            MentorshipSessionHistory.mentorship_id == ms.id,
+            MentorshipSessionHistory.status.in_(SessionStatus.SCHEDULED),
+        )
         .order_by(MentorshipSessionHistory.session_date.desc(), MentorshipSessionHistory.start_time.desc())
         .first()
     )
@@ -299,6 +306,7 @@ def _mentorship_payload(ms):
             "time": f"{fmt_range(session.start_time, session.end_time)} (IST)" if session else None,
             "link": session.google_meet_link if session else None,
             "status": session.status.lower() if session else None,
+            **(join_info(session) if session else {"startsAt": None, "endsAt": None, "joinFrom": None}),
         },
         "messages": [message_payload(m) for m in messages],
         "notes": summary.summary if summary else None,
@@ -306,6 +314,16 @@ def _mentorship_payload(ms):
             {"id": a.id, "text": a.description, "done": a.status == ActionItemStatus.COMPLETED} for a in _action_items(ms)
         ],
         "completed": bool(session and session.status == SessionStatus.COMPLETED),
+        # the shown session can be marked complete (booked and its end time has passed)
+        "canMarkComplete": bool(session and session.status == SessionStatus.BOOKED and meeting_has_ended(session)),
+        # Meeting requests made from the chat: pending ones and the mentor's recent declines.
+        "meetingRequests": [
+            meeting_payload(s)
+            for s in open_meeting_requests(ms, (SessionStatus.REQUESTED, SessionStatus.DECLINED))
+        ],
+        "slots": upcoming_slots(mentor),  # open slots the student can ask for
+        # a booked meeting that has not ended yet blocks new meeting requests
+        "hasUpcomingMeeting": upcoming_session(ms) is not None,
     }
 
 
@@ -343,10 +361,10 @@ def send_message():
 @student_bp.patch("/student/mentorship")
 @roles_required(Role.STUDENT)
 def update_mentorship():
-    """PATCH /api/student/mentorship { actionItems?: [{ id, done }], completed?: true }
+    """PATCH /api/student/mentorship { actionItems?: [{ id, done }], completed?: true, sessionId? }
 
-    actionItems ticks/unticks the mentor's action items; completed marks the latest booked
-    session that has already taken place as completed.
+    actionItems ticks/unticks the mentor's action items; completed marks a booked session as
+    completed once its end time has passed: the one in sessionId, else the latest one that has ended.
     """
     data = json_body()
     if "actionItems" not in data and "completed" not in data:
@@ -376,18 +394,159 @@ def update_mentorship():
     if "completed" in data:
         if data["completed"] is not True:
             raise ApiError("completed can only be set to true")
-        session = (
-            MentorshipSessionHistory.query.filter(
-                MentorshipSessionHistory.mentorship_id == ms.id,
-                MentorshipSessionHistory.status == SessionStatus.BOOKED,
-                MentorshipSessionHistory.session_date <= today_ist(),
+        session_id = data.get("sessionId")
+        if session_id is not None:
+            # the session shown on the student's card
+            if isinstance(session_id, bool) or not isinstance(session_id, int):
+                raise ApiError("sessionId must be a number")
+            session = db.session.get(MentorshipSessionHistory, session_id)
+            if not session or session.mentorship_id != ms.id:
+                raise ApiError("Session not found", 404)
+            if session.status == SessionStatus.COMPLETED:
+                raise ApiError("This session is already marked as completed", 409)
+            if session.status != SessionStatus.BOOKED:
+                raise ApiError("Only booked sessions can be marked as completed", 409)
+            if not meeting_has_ended(session):
+                raise ApiError(f"You can mark this session complete after it ends ({fmt_time(session.end_time)} IST)", 409)
+        else:
+            # latest booked session whose end time has passed
+            candidates = (
+                MentorshipSessionHistory.query.filter(
+                    MentorshipSessionHistory.mentorship_id == ms.id,
+                    MentorshipSessionHistory.status == SessionStatus.BOOKED,
+                    MentorshipSessionHistory.session_date <= today_ist(),
+                )
+                .order_by(MentorshipSessionHistory.session_date.desc(), MentorshipSessionHistory.end_time.desc())
+                .all()
             )
-            .order_by(MentorshipSessionHistory.session_date.desc())
-            .first()
-        )
-        if not session:
-            raise ApiError("There is no booked session that has already taken place", 409)
+            session = next((x for x in candidates if meeting_has_ended(x)), None)
+            if not session:
+                raise ApiError("There is no booked session that has ended yet", 409)
         session.status = SessionStatus.COMPLETED
 
     db.session.commit()
     return jsonify(_mentorship_payload(ms))
+
+
+# ---------------------------------------------------------------- meeting requests (from the chat)
+
+def _post_message(ms, sender, text):
+    db.session.add(Message(student_id=ms.student.student_id, mentor_id=ms.mentor.mentor_id, message=text, sender=sender))
+
+
+@student_bp.post("/student/mentorship/meetings")
+@roles_required(Role.STUDENT)
+def request_meeting():
+    """POST /api/student/mentorship/meetings { slot } -> 201 mentorship
+
+    Asks the current mentor for another meeting in one of their open slots (a label from
+    `slots`). The mentor accepts or declines it from their messages. Not allowed while a request is
+    pending or a booked meeting is still ahead (or in progress).
+    """
+    data = json_body()
+    ms = _current_mentorship()
+    if not ms:
+        raise ApiError("You can request meetings once a mentor accepts your mentorship request", 409)
+    if not data.get("slot"):
+        raise ApiError("Pick a slot for the meeting")
+    if open_meeting_requests(ms):
+        raise ApiError("You already have a meeting request waiting for your mentor", 409)
+    booked = upcoming_session(ms)
+    if booked:
+        raise ApiError(
+            f"You already have a meeting scheduled on {slot_label(booked.session_date, booked.start_time, booked.end_time)}"
+            " (IST). You can request another one after it.", 409,
+        )
+    slot, day = _resolve_slot(ms.mentor, data.get("slot"))
+    now = now_ist()
+    if day == now.date() and slot.start_time <= now.time().replace(tzinfo=None):
+        raise ApiError("Selected slot has already started")
+    if slot_is_taken(ms.mentor.mentor_id, day, slot.start_time):
+        raise ApiError("Selected slot is no longer available", 409)
+
+    meeting = MentorshipSessionHistory(
+        mentorship=ms, student_id=ms.student.student_id, mentor_id=ms.mentor.mentor_id, session_date=day,
+        start_time=slot.start_time, end_time=slot.end_time, status=SessionStatus.REQUESTED,
+    )
+    db.session.add(meeting)
+    _post_message(ms, Role.STUDENT, f"Requested a meeting: {slot_label(day, slot.start_time, slot.end_time)} (IST)")
+    db.session.commit()
+    return jsonify(_mentorship_payload(ms)), 201
+
+
+@student_bp.patch("/student/mentorship/meetings/<int:meeting_id>/cancel")
+@roles_required(Role.STUDENT)
+def cancel_meeting_request(meeting_id):
+    """PATCH /api/student/mentorship/meetings/:id/cancel -> mentorship (withdraws a pending request)"""
+    ms = _current_mentorship()
+    meeting = db.session.get(MentorshipSessionHistory, meeting_id)
+    if not ms or not meeting or meeting.mentorship_id != ms.id:
+        raise ApiError("Meeting request not found", 404)
+    if meeting.status != SessionStatus.REQUESTED:
+        raise ApiError("Only pending meeting requests can be withdrawn", 409)
+    meeting.status = SessionStatus.CANCELLED
+    label = slot_label(meeting.session_date, meeting.start_time, meeting.end_time)
+    _post_message(ms, Role.STUDENT, f"Withdrew the meeting request for {label} (IST)")
+    db.session.commit()
+    return jsonify(_mentorship_payload(ms))
+
+
+# ---------------------------------------------------------------- my mentor(s)
+
+def _my_mentor_payload(ms):
+    nxt = upcoming_session(ms) if ms.status == MentorshipStatus.ACTIVE else None
+    completed = sum(1 for x in ms.sessions if x.status == SessionStatus.COMPLETED)
+    return {
+        "mentorshipId": ms.id,
+        "status": ms.status.lower(),  # active / ended / completed
+        "mentor": mentor_card(ms.mentor, _me()),
+        "goal": ms.request.goal.goal_name if ms.request.goal else None,
+        "startDate": fmt_date(ms.start_date),
+        "endDate": fmt_date(ms.end_date),
+        "endedBy": ms.ended_by,  # student / mentor (None for active or completed mentorships)
+        "endReason": ms.end_reason,
+        "sessionsCompleted": completed,
+        "nextMeeting": {**meeting_payload(nxt), **join_info(nxt)} if nxt else None,
+        "pendingMeetingRequests": len(open_meeting_requests(ms)) if ms.status == MentorshipStatus.ACTIVE else 0,
+    }
+
+
+def _my_mentors():
+    rows = (
+        Mentorship.query.join(MentoringRequest, Mentorship.request_id == MentoringRequest.id)
+        .filter(MentoringRequest.student_id == _me().student_id)
+        .order_by(Mentorship.start_date.desc(), Mentorship.id.desc())
+        .all()
+    )
+    active = [ms for ms in rows if ms.status == MentorshipStatus.ACTIVE]
+    past = [ms for ms in rows if ms.status != MentorshipStatus.ACTIVE]
+    return {"active": [_my_mentor_payload(ms) for ms in active], "past": [_my_mentor_payload(ms) for ms in past]}
+
+
+@student_bp.get("/student/my-mentors")
+@roles_required(Role.STUDENT)
+def my_mentors():
+    """GET /api/student/my-mentors -> { active: [...], past: [...] } (mentor card, goal, dates, sessions, next meeting)"""
+    return jsonify(_my_mentors())
+
+
+@student_bp.post("/student/mentorships/<int:mentorship_id>/end")
+@roles_required(Role.STUDENT)
+def end_my_mentorship(mentorship_id):
+    """POST /api/student/mentorships/:id/end { reason? } -> { active, past }
+
+    Ends an active mentorship: it becomes Ended (end date today), its upcoming booked meetings and
+    pending meeting requests are cancelled, and a closing note is posted in the chat. Completed
+    sessions and action items are kept. The mentor's capacity is freed.
+    """
+    data = json_body()
+    reason = opt_str(data, "reason", "Reason", MAX_END_REASON)
+    ms = db.session.get(Mentorship, mentorship_id)
+    if not ms or ms.request.student_id != _me().student_id:
+        raise ApiError("Mentorship not found", 404)
+    if ms.status != MentorshipStatus.ACTIVE:
+        raise ApiError(f"This mentorship has already {ms.status.lower()}", 409)
+
+    end_mentorship(ms, Role.STUDENT, reason)
+    db.session.commit()
+    return jsonify(_my_mentors())

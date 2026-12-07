@@ -4,18 +4,19 @@ import re
 from datetime import datetime, time, timedelta, timezone
 
 from flask import jsonify, request
-from sqlalchemy import func
+from sqlalchemy import and_, func, or_
 
 from auth_utils import is_profile_complete
 from models import (
     DAYS_OF_WEEK, AccountStatus, ActionItem, ActionItemStatus, CareerGoal, MentoringRequest, Mentorship,
-    MentorshipSessionHistory, MentorshipStatus, SessionStatus, SessionSummary, Skill, db,
+    MentorshipSessionHistory, MentorshipStatus, Message, SessionStatus, SessionSummary, Skill, db,
 )
 
 IST = timezone(timedelta(hours=5, minutes=30))
 LINKEDIN_RE = re.compile(r"^https?://(www\.)?linkedin\.com/.+", re.I)
 _DAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 _MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+JOIN_EARLY_MINUTES = 10  # the Join button opens this long before a meeting starts
 SLOT_DAYS_AHEAD = 14  # how far ahead bookable slots are listed
 MAX_SLOTS = 8
 
@@ -253,11 +254,19 @@ def completed_session_count(mentor_id):
 
 
 def upcoming_session(mentorship):
+    """The next booked meeting that has not ended yet (one in progress counts)."""
+    now = now_ist()
     return (
         MentorshipSessionHistory.query.filter(
             MentorshipSessionHistory.mentorship_id == mentorship.id,
             MentorshipSessionHistory.status == SessionStatus.BOOKED,
-            MentorshipSessionHistory.session_date >= today_ist(),
+            or_(
+                MentorshipSessionHistory.session_date > now.date(),
+                and_(
+                    MentorshipSessionHistory.session_date == now.date(),
+                    MentorshipSessionHistory.end_time > now.time().replace(tzinfo=None),
+                ),
+            ),
         )
         .order_by(MentorshipSessionHistory.session_date, MentorshipSessionHistory.start_time)
         .first()
@@ -287,10 +296,35 @@ def mentorship_progress(mentorship):
     return round(100 * done / total) if total else 0
 
 
+def taken_slots(mentor_id, start_date, end_date):
+    """{(date, start_time)} the mentor already has a booked or requested meeting in."""
+    rows = MentorshipSessionHistory.query.filter(
+        MentorshipSessionHistory.mentor_id == mentor_id,
+        MentorshipSessionHistory.status.in_(SessionStatus.HOLDS_SLOT),
+        MentorshipSessionHistory.session_date >= start_date,
+        MentorshipSessionHistory.session_date <= end_date,
+    ).all()
+    return {(r.session_date, r.start_time) for r in rows}
+
+
+def slot_is_taken(mentor_id, day, start, exclude_id=None):
+    q = MentorshipSessionHistory.query.filter(
+        MentorshipSessionHistory.mentor_id == mentor_id,
+        MentorshipSessionHistory.status.in_(SessionStatus.HOLDS_SLOT),
+        MentorshipSessionHistory.session_date == day,
+        MentorshipSessionHistory.start_time == start,
+    )
+    if exclude_id is not None:
+        q = q.filter(MentorshipSessionHistory.id != exclude_id)
+    return db.session.query(q.exists()).scalar()
+
+
 def upcoming_slots(mentor):
-    """Next concrete dates for the mentor's active weekly availability ranges."""
+    """Next concrete dates for the mentor's active weekly availability ranges
+    (slots that already have a booked or requested meeting are left out)."""
     now = now_ist()
     active = [a for a in mentor.availability if a.is_active]
+    taken = taken_slots(mentor.mentor_id, now.date(), now.date() + timedelta(days=SLOT_DAYS_AHEAD))
     slots = []
     for offset in range(SLOT_DAYS_AHEAD):
         d = now.date() + timedelta(days=offset)
@@ -298,6 +332,8 @@ def upcoming_slots(mentor):
         for a in sorted((a for a in active if a.day_of_week == weekday), key=lambda a: a.start_time):
             if offset == 0 and a.start_time <= now.time().replace(tzinfo=None):
                 continue  # already started today
+            if (d, a.start_time) in taken:
+                continue
             slots.append(slot_label(d, a.start_time, a.end_time))
             if len(slots) >= MAX_SLOTS:
                 return slots
@@ -367,6 +403,11 @@ def mentor_card(mentor, student=None, detail=False):
         "quote": first_sentence[:140] if first_sentence else None,
         "about": mentor.bio,
         "linkedin": mentor.linkedin,
+        # The student already has an active mentorship with this mentor: they ask for
+        # further meetings from the chat instead of sending a new mentorship request.
+        "isMyMentor": bool(
+            student and active_mentorships_query(mentor_id=mentor.mentor_id, student_id=student.student_id).first()
+        ),
     }
     if detail:
         data["careerPath"] = career_path_payload(mentor)
@@ -423,6 +464,74 @@ def message_payload(msg):
         "time": chat_time(msg.sent_date),
         "sentAt": msg.sent_date.isoformat() + "Z",
     }
+
+
+def meeting_payload(s):
+    """A meeting request / booked meeting as shown in the chat."""
+    return {
+        "id": s.id,
+        "slot": slot_label(s.session_date, s.start_time, s.end_time),
+        "date": fmt_day_date(s.session_date),
+        "time": f"{fmt_range(s.start_time, s.end_time)} (IST)",
+        "status": s.status.lower(),
+        "link": s.google_meet_link,
+    }
+
+
+def meeting_window(s):
+    """(start, end) of a meeting as aware IST datetimes."""
+    return (
+        datetime.combine(s.session_date, s.start_time, tzinfo=IST),
+        datetime.combine(s.session_date, s.end_time, tzinfo=IST),
+    )
+
+
+def meeting_has_ended(s):
+    return meeting_window(s)[1] <= now_ist()
+
+
+def join_info(s):
+    """Times the frontend needs to enable the Join button (from JOIN_EARLY_MINUTES before the
+    start until the end). Absolute ISO times with the IST offset, so any browser clock zone works."""
+    start, end = meeting_window(s)
+    return {
+        "startsAt": start.isoformat(),
+        "endsAt": end.isoformat(),
+        "joinFrom": (start - timedelta(minutes=JOIN_EARLY_MINUTES)).isoformat(),
+    }
+
+
+MAX_END_REASON = 300
+
+
+def end_mentorship(ms, by_role, reason=None):
+    """End an active mentorship early (by the student or the mentor). Upcoming booked meetings and
+    pending meeting requests are cancelled; completed sessions and action items are kept; a closing
+    note goes into the chat. The caller commits."""
+    for meeting in ms.sessions:
+        if meeting.status == SessionStatus.REQUESTED or (
+            meeting.status == SessionStatus.BOOKED and not meeting_has_ended(meeting)
+        ):
+            meeting.status = SessionStatus.CANCELLED
+    ms.status, ms.end_date = MentorshipStatus.ENDED, today_ist()
+    ms.ended_by, ms.end_reason = by_role, reason
+    db.session.add(Message(
+        student_id=ms.student.student_id, mentor_id=ms.mentor.mentor_id, sender=by_role,
+        message="Ended the mentorship" + (f": {reason}" if reason else "."),
+    ))
+
+
+def open_meeting_requests(mentorship, statuses=(SessionStatus.REQUESTED,)):
+    """Meeting requests of this mentorship that are still ahead (today included), soonest first."""
+    return (
+        MentorshipSessionHistory.query.filter(
+            MentorshipSessionHistory.mentorship_id == mentorship.id,
+            MentorshipSessionHistory.status.in_(statuses),
+            MentorshipSessionHistory.session_date >= today_ist(),
+        )
+        .order_by(MentorshipSessionHistory.session_date, MentorshipSessionHistory.start_time)
+        .all()
+    )
 
 
 def session_when(session):

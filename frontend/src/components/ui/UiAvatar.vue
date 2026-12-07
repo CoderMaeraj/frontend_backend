@@ -1,6 +1,6 @@
 <template>
   <div class="avatar" :style="style">
-    <img v-if="src" :src="src" :alt="name" loading="lazy" />
+    <img v-if="src" :src="mediaUrl(src)" :alt="name" loading="lazy" />
     <span v-else>{{ initials }}</span>
     <i v-if="online" class="online" />
   </div>
@@ -8,6 +8,7 @@
 
 <script setup>
 import { computed } from 'vue'
+import { mediaUrl } from '@/api/client'
 
 const props = defineProps({
   src: { type: String, default: null },

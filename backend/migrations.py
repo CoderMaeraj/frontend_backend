@@ -19,6 +19,8 @@ MIGRATIONS = [
     ("mentoring_request", "decline_reason", ""),
     ("message", "sender", ""),
     ("session_summary", "title", ""),
+    ("mentorship", "ended_by", ""),
+    ("mentorship", "end_reason", ""),
 ]
 
 

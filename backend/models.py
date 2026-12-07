@@ -45,9 +45,13 @@ class MentorshipStatus:
 
 
 class SessionStatus:
+    REQUESTED = "REQUESTED"  # a mentee asked for this meeting from the chat; waiting for the mentor
     BOOKED = "BOOKED"
     COMPLETED = "COMPLETED"
     CANCELLED = "CANCELLED"
+    DECLINED = "DECLINED"  # the mentor turned the meeting request down
+    SCHEDULED = (BOOKED, COMPLETED)  # meetings that are (or were) actually on the calendar
+    HOLDS_SLOT = (REQUESTED, BOOKED)  # a slot with one of these is not offered to anyone else
 
 
 class ConcernStatus:
@@ -296,6 +300,8 @@ class Mentorship(db.Model):
     status = db.Column(db.Text, nullable=False, default=MentorshipStatus.ACTIVE)
     start_date = db.Column(db.Date, nullable=False, default=lambda: datetime.utcnow().date())
     end_date = db.Column(db.Date)
+    ended_by = db.Column(db.String(10))  # "student" / "mentor" when ended early (status Ended)
+    end_reason = db.Column(db.Text)  # optional note from whoever ended it
     mentor_time_slot = db.Column(db.Integer, db.ForeignKey("mentor_availability.id", ondelete="SET NULL"))
 
     request = db.relationship("MentoringRequest", back_populates="mentorship")

@@ -1,20 +1,33 @@
-"""Shared student/mentor APIs: form options from the database and account settings.
+"""Shared account APIs: form options from the database, account settings and profile photos.
 
-These are new endpoints next to the auth API (which is unchanged); the admin account is not served here.
+Name and password changes are for students and mentors (the admin account is configured on the
+server). Every role can upload a profile photo. The email address cannot be changed.
 """
+import os
 import re
+import secrets
 
-from flask import Blueprint, g, jsonify
+from flask import Blueprint, current_app, g, jsonify, request, send_from_directory
 
 from auth_utils import roles_required, user_payload
-from models import ACADEMIC_LEVELS, CareerGoal, Role, Skill, User, db
-from routes.auth import EMAIL_RE, MIN_PASSWORD
+from models import ACADEMIC_LEVELS, CareerGoal, Role, Skill, db
+from routes.auth import MIN_PASSWORD
 from routes.common import ApiError, json_body, opt_str, register_error_handler
 
 account_bp = Blueprint("account", __name__, url_prefix="/api")
 register_error_handler(account_bp)
 
 STUDENT_OR_MENTOR = (Role.STUDENT, Role.MENTOR)
+AVATAR_DIR = "avatars"
+AVATAR_PREFIX = f"uploads/{AVATAR_DIR}/"  # User.user_photo value; the frontend serves it from <api>/uploads/...
+
+# Detected from the file's first bytes, never from the client's filename or content type.
+IMAGE_SIGNATURES = (
+    (bytes.fromhex("89504e470d0a1a0a"), "png"),
+    (bytes.fromhex("ffd8ff"), "jpg"),
+    (b"GIF87a", "gif"),
+    (b"GIF89a", "gif"),
+)
 
 
 @account_bp.get("/options")
@@ -33,18 +46,18 @@ def options():
 @account_bp.patch("/account")
 @roles_required(*STUDENT_OR_MENTOR, complete_profile=False)
 def update_account():
-    """PATCH /api/account { name?, email? } -> { user }"""
+    """PATCH /api/account { name? } -> { user }
+
+    The email address is the login id and cannot be changed; sending the current email is allowed.
+    """
     data = json_body()
     user = g.user
+    if "email" in data:
+        email = data["email"]
+        if not isinstance(email, str) or email.strip().lower() != user.email:
+            raise ApiError("Email address cannot be changed")
     if "name" in data:
         user.name = opt_str(data, "name", "Name", 120, required=True)
-    if "email" in data:
-        email = (opt_str(data, "email", "Email", 255, required=True) or "").lower()
-        if not EMAIL_RE.match(email):
-            raise ApiError("Enter a valid email")
-        if email != user.email and User.query.filter_by(email=email).first():
-            raise ApiError("Email already registered", 409)
-        user.email = email
     db.session.commit()
     return jsonify({"user": user_payload(user)})
 
@@ -66,3 +79,75 @@ def change_password():
     g.user.set_password(new)
     db.session.commit()
     return jsonify({"message": "Password updated"})
+
+
+# ---------------------------------------------------------------- profile photo
+
+def _avatar_folder():
+    folder = os.path.join(current_app.config["UPLOAD_FOLDER"], AVATAR_DIR)
+    os.makedirs(folder, exist_ok=True)
+    return folder
+
+
+def _image_ext(head):
+    for sig, ext in IMAGE_SIGNATURES:
+        if head.startswith(sig):
+            return ext
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "webp"
+    return None
+
+
+def _delete_photo_file(user):
+    """Remove the user's uploaded file (if the photo is one of ours)."""
+    path = user.user_photo or ""
+    if path.startswith(AVATAR_PREFIX):
+        name = os.path.basename(path)
+        try:
+            os.remove(os.path.join(_avatar_folder(), name))
+        except OSError:
+            pass
+
+
+@account_bp.post("/account/photo")
+@roles_required(*Role.ALL, complete_profile=False)
+def upload_photo():
+    """POST /api/account/photo  multipart/form-data with a `photo` file (PNG, JPG, GIF or WebP) -> { user }"""
+    file = request.files.get("photo")
+    if not file or not file.filename:
+        raise ApiError("Choose an image to upload")
+    data = file.read(current_app.config["MAX_PHOTO_BYTES"] + 1)
+    if not data:
+        raise ApiError("The uploaded file is empty")
+    if len(data) > current_app.config["MAX_PHOTO_BYTES"]:
+        limit_mb = current_app.config["MAX_PHOTO_BYTES"] / (1024 * 1024)
+        raise ApiError(f"Photo must be at most {limit_mb:g} MB")
+    ext = _image_ext(data[:16])
+    if not ext:
+        raise ApiError("Photo must be a PNG, JPG, GIF or WebP image")
+
+    user = g.user
+    name = f"{user.user_id}_{secrets.token_hex(8)}.{ext}"
+    with open(os.path.join(_avatar_folder(), name), "wb") as fh:
+        fh.write(data)
+    _delete_photo_file(user)
+    user.user_photo = AVATAR_PREFIX + name
+    db.session.commit()
+    return jsonify({"user": user_payload(user)})
+
+
+@account_bp.delete("/account/photo")
+@roles_required(*Role.ALL, complete_profile=False)
+def delete_photo():
+    """DELETE /api/account/photo -> { user }"""
+    user = g.user
+    _delete_photo_file(user)
+    user.user_photo = None
+    db.session.commit()
+    return jsonify({"user": user_payload(user)})
+
+
+@account_bp.get(f"/uploads/{AVATAR_DIR}/<path:filename>")
+def serve_photo(filename):
+    """GET /api/uploads/avatars/:file  (public, so <img> tags can load it; names are random)"""
+    return send_from_directory(_avatar_folder(), filename, max_age=86400)

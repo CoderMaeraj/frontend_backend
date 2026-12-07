@@ -29,16 +29,51 @@
 
         <div class="card fade-up" style="animation-delay: 0.06s">
           <div class="card-head"><h4>{{ s.session.status === 'booked' ? 'Upcoming session' : 'Latest session' }}</h4></div>
-          <p v-if="!s.session.date" class="small muted">No session booked yet. Your mentor will record sessions here.</p>
+          <p v-if="!s.session.date" class="small muted">No session booked yet. Request a meeting from the chat below.</p>
           <div v-else class="session-row">
             <div class="flex items-center gap-3"><span class="icon-box"><CalendarDays /></span><div><b>{{ s.session.date }}</b><p class="small muted">{{ s.session.time }}</p></div></div>
-            <div class="flex items-center gap-3"><span class="icon-box teal"><Video /></span><div class="grow"><b>Google Meet</b><p class="small muted truncate">{{ s.session.link || 'Link not shared yet' }}</p></div></div>
-            <a v-if="s.session.link" :href="s.session.link" target="_blank" rel="noopener" class="btn btn-primary btn-sm">Join meeting <ExternalLink /></a>
+            <div class="flex items-center gap-3"><span class="icon-box teal"><Video /></span><div class="grow min0"><b>Google Meet</b><p class="small muted truncate">{{ meetText }}</p></div></div>
+            <a v-if="isBooked && join.state === 'live'" :href="join.link" target="_blank" rel="noopener noreferrer" class="btn btn-primary btn-sm">Join meeting <ExternalLink /></a>
+            <button v-else-if="isBooked && join.state !== 'ended'" type="button" class="btn btn-primary btn-sm" disabled :title="meetText">Join meeting</button>
           </div>
         </div>
 
         <div class="card chat-card fade-up" style="animation-delay: 0.12s">
-          <h4>Conversation</h4>
+          <div class="flex items-center justify-between gap-2 wrap">
+            <h4>Conversation</h4>
+            <button type="button" class="btn btn-soft btn-sm" :disabled="!canRequestMeeting" :title="requestBlockedReason" @click="meetOpen = !meetOpen">
+              <CalendarPlus /> Request a meeting
+            </button>
+          </div>
+
+          <!-- Meeting requests to the current mentor -->
+          <div v-if="pendingMeeting" class="notice notice-warning meet-banner mt-3">
+            <Hourglass />
+            <div class="grow"><b class="small">Meeting requested</b><p class="tiny">{{ pendingMeeting.slot }} (IST) · waiting for {{ firstName }} to confirm</p></div>
+            <button type="button" class="btn btn-ghost btn-sm" :disabled="meetBusy" @click="withdraw(pendingMeeting.id)">Withdraw</button>
+          </div>
+          <div v-else-if="meetingScheduled" class="notice meet-banner mt-3">
+            <CalendarCheck />
+            <p class="tiny grow">{{ requestBlockedReason }}</p>
+          </div>
+          <div v-else-if="declinedMeeting" class="notice meet-banner mt-3">
+            <CalendarX />
+            <p class="tiny grow">{{ firstName }} couldn't make {{ declinedMeeting.slot }}. Pick another slot.</p>
+          </div>
+
+          <Transition name="fade">
+            <form v-if="meetOpen && canRequestMeeting" class="meet-picker mt-3" @submit.prevent="requestMeeting">
+              <template v-if="s.slots.length">
+                <select v-model="meetSlot" class="select grow" aria-label="Meeting slot">
+                  <option v-for="sl in s.slots" :key="sl" :value="sl">{{ sl }} (IST)</option>
+                </select>
+                <button class="btn btn-primary btn-sm" :disabled="!meetSlot || meetBusy"><span v-if="meetBusy" class="spinner" /><template v-else>Send request</template></button>
+              </template>
+              <p v-else class="small muted grow">{{ firstName }} has no open slots in the next two weeks. Ask them in the chat.</p>
+              <button type="button" class="btn btn-ghost btn-icon btn-sm" aria-label="Close" @click="meetOpen = false"><X /></button>
+            </form>
+          </Transition>
+
           <div class="chat">
             <div ref="scroller" class="messages">
               <p v-if="!s.messages.length" class="small muted center">Say hello to {{ s.mentor.name.split(' ')[0] }} 👋</p>
@@ -78,9 +113,12 @@
               <span>{{ a.text }}</span>
             </label>
           </div>
-          <button v-if="s.session.date" class="btn btn-block mt-4" :class="s.completed ? 'btn-soft' : 'btn-success'" :disabled="s.completed" @click="complete">
-            <CircleCheck /> {{ s.completed ? 'Session completed' : 'Mark session complete' }}
-          </button>
+          <template v-if="s.session.date">
+            <button class="btn btn-block mt-4" :class="s.completed ? 'btn-soft' : 'btn-success'" :disabled="!canComplete || completing" :title="completeHint" @click="complete">
+              <span v-if="completing" class="spinner" /><template v-else><CircleCheck /> {{ s.completed ? 'Session completed' : 'Mark session complete' }}</template>
+            </button>
+            <p v-if="completeHint" class="tiny muted mt-2 center">{{ completeHint }}</p>
+          </template>
         </div>
       </aside>
     </div>
@@ -89,7 +127,9 @@
 
 <script setup>
 import { ref, computed, onMounted, nextTick } from 'vue'
-import { CalendarDays, Video, ExternalLink, SendHorizontal, FileText, PlayCircle, CircleCheck } from '@lucide/vue'
+import { useRoute } from 'vue-router'
+import { useNow, joinStatus } from '@/composables/useMeetingJoin'
+import { CalendarDays, Video, ExternalLink, SendHorizontal, FileText, PlayCircle, CircleCheck, CalendarPlus, CalendarX, CalendarCheck, Hourglass, X } from '@lucide/vue'
 import UiAvatar from '@/components/ui/UiAvatar.vue'
 import StatusBadge from '@/components/ui/StatusBadge.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
@@ -109,9 +149,76 @@ const recs = [
 ]
 const doneCount = computed(() => s.value.actionItems.filter((a) => a.done).length)
 
+// Joining the booked meeting: opens 10 min before the start, closes at the end
+const now = useNow()
+const isBooked = computed(() => s.value?.session.status === 'booked')
+const join = computed(() => joinStatus(isBooked.value ? s.value.session : null, now.value))
+const meetText = computed(() => {
+  const j = join.value
+  if (!isBooked.value) return s.value?.session.link ? 'Meeting is over' : 'No link for this meeting'
+  if (j.state === 'ended') return 'This meeting has ended'
+  if (!j.link) return `${j.text}. Link not shared yet`
+  if (j.state === 'early') return `${j.text}. You can join from 10 minutes before`
+  return j.text
+})
+
+// Asking the current mentor for another meeting (instead of a new mentorship request)
+const route = useRoute()
+const meetOpen = ref(false)
+const meetSlot = ref('')
+const meetBusy = ref(false)
+const firstName = computed(() => s.value?.mentor.name.split(' ')[0] || 'Your mentor')
+const pendingMeeting = computed(() => s.value?.meetingRequests.find((m) => m.status === 'requested') || null)
+// A booked meeting that has not ended blocks new requests (the clock re-enables the button once it ends).
+const meetingScheduled = computed(() => !!s.value?.hasUpcomingMeeting && isBooked.value && join.value.state !== 'ended')
+const canRequestMeeting = computed(() => !pendingMeeting.value && !meetingScheduled.value)
+const requestBlockedReason = computed(() => {
+  if (pendingMeeting.value) return 'You already have a meeting request waiting for your mentor.'
+  if (meetingScheduled.value) return `You have a meeting scheduled on ${s.value.session.date}, ${s.value.session.time}. You can request another one after it.`
+  return ''
+})
+const declinedMeeting = computed(() => s.value?.meetingRequests.filter((m) => m.status === 'declined').at(-1) || null)
+
+function applyMentorship(res) {
+  s.value = res
+  if (!res.slots.includes(meetSlot.value)) meetSlot.value = res.slots[0] || ''
+  scrollDown()
+}
+
+async function requestMeeting() {
+  meetBusy.value = true
+  try {
+    applyMentorship(await studentApi.requestMeeting(meetSlot.value))
+    meetOpen.value = false
+    toast.success(`Meeting request sent to ${firstName.value}`)
+  } catch (e) {
+    toast.error(e.message)
+  } finally {
+    meetBusy.value = false
+  }
+}
+
+async function withdraw(id) {
+  meetBusy.value = true
+  try {
+    applyMentorship(await studentApi.cancelMeeting(id))
+    toast.success('Meeting request withdrawn')
+  } catch (e) {
+    toast.error(e.message)
+  } finally {
+    meetBusy.value = false
+  }
+}
+
 onMounted(async () => {
   try {
     s.value = await studentApi.getMentorship()
+    if (s.value) {
+      // arriving from a mentor's profile with a slot picked: open the picker on it
+      const wanted = route.query.slot
+      meetSlot.value = s.value.slots.includes(wanted) ? wanted : s.value.slots[0] || ''
+      meetOpen.value = !!wanted && canRequestMeeting.value
+    }
   } catch (e) {
     toast.error(e.message)
   } finally {
@@ -148,14 +255,26 @@ async function saveItems() {
     toast.error(e.message)
   }
 }
+// A session can only be marked complete once its end time has passed (the clock re-enables the button).
+const completing = ref(false)
+const canComplete = computed(() => !s.value.completed && isBooked.value && join.value.state === 'ended')
+const completeHint = computed(() => {
+  if (s.value.completed || canComplete.value) return ''
+  if (!isBooked.value) return 'Only booked sessions can be marked complete.'
+  return `You can mark this session complete after it ends (${s.value.session.date}, ${s.value.session.time}).`
+})
+
 async function complete() {
+  if (!canComplete.value) return
+  completing.value = true
   try {
-    const res = await studentApi.updateMentorship({ completed: true })
-    s.value.completed = res.completed
-    s.value.session = res.session
+    const res = await studentApi.updateMentorship({ completed: true, sessionId: s.value.session.id })
+    s.value = { ...res, messages: res.messages || s.value.messages }
     toast.success('Session marked as complete')
   } catch (e) {
     toast.error(e.message)
+  } finally {
+    completing.value = false
   }
 }
 </script>
@@ -163,6 +282,7 @@ async function complete() {
 <style scoped>
 .layout { display: grid; grid-template-columns: 1fr 340px; gap: 20px; align-items: start; }
 .mentor-head { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+.min0 { min-width: 0; }
 .session-row { display: grid; grid-template-columns: auto 1fr auto; gap: 18px; align-items: center; }
 .icon-box.teal { background: var(--info-bg); color: var(--info); }
 .chat { display: flex; flex-direction: column; margin-top: 14px; }
@@ -180,6 +300,8 @@ async function complete() {
 @keyframes blink { 0%, 80%, 100% { opacity: 0.3; transform: translateY(0); } 40% { opacity: 1; transform: translateY(-3px); } }
 .msg-enter-active { transition: all 0.35s var(--ease); }
 .msg-enter-from { opacity: 0; transform: translateY(10px) scale(0.97); }
+.meet-banner { display: flex; align-items: center; gap: 10px; }
+.meet-picker { display: flex; align-items: center; gap: 8px; padding: 10px; border: 1px solid var(--primary-100); border-radius: 12px; background: var(--primary-50); }
 .composer { display: flex; gap: 8px; padding-top: 12px; border-top: 1px solid var(--border); }
 .res { display: flex; gap: 12px; align-items: center; padding: 10px; border-radius: 10px; transition: background 0.2s; cursor: pointer; }
 .res:hover { background: var(--surface-2); }

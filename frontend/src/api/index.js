@@ -29,8 +29,18 @@ export const accountApi = {
   // GET /options -> { careerGoals: [{ name, description }], skills: [name], academicLevels: [name] }
   getOptions: () => http({ url: '/options' }),
 
-  // PATCH /account  { name?, email? } -> { user }
+  // PATCH /account  { name } -> { user }   (the email address cannot be changed)
   update: (data) => http({ url: '/account', method: 'PATCH', data }),
+
+  // POST /account/photo  multipart { photo } -> { user }   (every role; PNG/JPG/GIF/WebP, max 2 MB)
+  uploadPhoto: (file) => {
+    const data = new FormData()
+    data.append('photo', file)
+    return http({ url: '/account/photo', method: 'POST', data })
+  },
+
+  // DELETE /account/photo -> { user }
+  removePhoto: () => http({ url: '/account/photo', method: 'DELETE' }),
 
   // PUT /account/password  { currentPassword, newPassword } -> { message }
   changePassword: (currentPassword, newPassword) =>
@@ -82,8 +92,21 @@ export const studentApi = {
   // POST /student/mentorship/messages  { text }
   sendMessage: (text) => http({ url: '/student/mentorship/messages', method: 'POST', data: { text } }),
 
-  // PATCH /student/mentorship  { actionItems: [{ id, done }] } | { completed: true }
-  updateMentorship: (data) => http({ url: '/student/mentorship', method: 'PATCH', data })
+  // PATCH /student/mentorship  { actionItems: [{ id, done }] } | { completed: true, sessionId }   (only after the session's end time)
+  updateMentorship: (data) => http({ url: '/student/mentorship', method: 'PATCH', data }),
+
+  // GET /student/my-mentors -> { active: [...], past: [...] }
+  //   each: { mentorshipId, status, mentor{card}, goal, startDate, endDate, sessionsCompleted, nextMeeting, pendingMeetingRequests }
+  getMyMentors: () => http({ url: '/student/my-mentors' }),
+
+  // POST /student/mentorships/:id/end  { reason? } -> { active, past }   (cancels upcoming meetings of that mentorship)
+  endMentorship: (id, reason = '') => http({ url: `/student/mentorships/${id}/end`, method: 'POST', data: { reason } }),
+
+  // POST /student/mentorship/meetings  { slot } -> mentorship   (ask the current mentor for another meeting)
+  requestMeeting: (slot) => http({ url: '/student/mentorship/meetings', method: 'POST', data: { slot } }),
+
+  // PATCH /student/mentorship/meetings/:id/cancel -> mentorship   (withdraw a pending meeting request)
+  cancelMeeting: (id) => http({ url: `/student/mentorship/meetings/${id}/cancel`, method: 'PATCH' })
 }
 
 
@@ -118,6 +141,9 @@ export const mentorApi = {
   // GET /mentor/mentees -> { list, capacity }
   getMentees: () => http({ url: '/mentor/mentees' }),
 
+  // POST /mentor/mentees/:id/end  { reason? } -> { list, capacity }   (:id = mentorship id; cancels upcoming meetings)
+  endMentee: (id, reason = '') => http({ url: `/mentor/mentees/${id}/end`, method: 'POST', data: { reason } }),
+
   // GET /mentor/conversations -> [{ mentee, lastMessage, unread }]
   getConversations: () => http({ url: '/mentor/conversations' }),
 
@@ -128,7 +154,17 @@ export const mentorApi = {
   sendMessage: (menteeId, text) => http({ url: `/mentor/conversations/${menteeId}/messages`, method: 'POST', data: { text } }),
 
   // GET /mentor/sessions -> { list, mentees, menteeOptions: [{ id, name }] }
+  //   list items: { id, menteeId, date, isoDate, time, upcoming, status, title, summary, actionItems }
   getSessions: () => http({ url: '/mentor/sessions' }),
+
+  // PUT /mentor/sessions/:id  { title, summary, actionItems: [{ text, done }] }  (new items; existing ones are kept)
+  updateSession: (id, data) => http({ url: `/mentor/sessions/${id}`, method: 'PUT', data }),
+
+  // PATCH /mentor/meetings/:id  { status: 'accepted' | 'declined', link?, reason? } -> { mentee, messages }
+  // PUT /mentor/meetings/:id/link  { link: url | null } -> { mentee, messages }   (booked meetings that have not ended)
+  setMeetingLink: (id, link) => http({ url: `/mentor/meetings/${id}/link`, method: 'PUT', data: { link } }),
+
+  respondMeeting: (id, status, extra = {}) => http({ url: `/mentor/meetings/${id}`, method: 'PATCH', data: { status, ...extra } }),
 
   // POST /mentor/sessions  { menteeId, date, title, summary, actionItems: [{ text, done }] }
   recordSession: (data) => http({ url: '/mentor/sessions', method: 'POST', data })

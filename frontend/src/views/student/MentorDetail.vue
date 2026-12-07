@@ -7,7 +7,7 @@
     <div v-else class="detail">
       <div class="stack">
         <div class="card head fade-up">
-          <img v-if="m.photo || m.avatar" :src="m.photo || m.avatar" :alt="m.name" class="photo" />
+          <img v-if="m.photo || m.avatar" :src="mediaUrl(m.photo || m.avatar)" :alt="m.name" class="photo" />
           <UiAvatar v-else :name="m.name" :size="110" />
           <div class="grow">
             <div class="flex items-center gap-2 wrap">
@@ -59,6 +59,15 @@
         </div>
         <p v-else class="muted small">No open slots right now.</p>
 
+        <template v-if="m.isMyMentor">
+          <div class="notice notice-success mt-4"><Info /> {{ m.name.split(' ')[0] }} is already your mentor. Ask for another meeting from your chat.</div>
+          <RouterLink
+            :to="{ path: '/student/messages', query: slot ? { slot } : {} }"
+            class="btn btn-primary btn-lg btn-block mt-4"
+          >Request a meeting in chat <MessageCircle /></RouterLink>
+        </template>
+
+        <template v-else>
         <div class="notice mt-4"><Info /> One active request at a time.</div>
         <div v-if="pending" class="notice notice-warning mt-2"><Hourglass /> You already have a pending request with {{ pending.mentor?.name }}.</div>
 
@@ -69,6 +78,7 @@
           :aria-disabled="!canRequest"
           @click="!canRequest && $event.preventDefault()"
         >Request mentorship <ArrowRight /></RouterLink>
+        </template>
       </aside>
     </div>
   </div>
@@ -77,11 +87,12 @@
 <script setup>
 import { ref, computed, onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { ArrowLeft, ArrowRight, MapPin, Star, CalendarCheck, Briefcase, Clock, Info, Hourglass } from '@lucide/vue'
+import { ArrowLeft, ArrowRight, MapPin, Star, CalendarCheck, Briefcase, Clock, Info, Hourglass, MessageCircle } from '@lucide/vue'
 import UiAvatar from '@/components/ui/UiAvatar.vue'
 import StatusBadge from '@/components/ui/StatusBadge.vue'
 import ProgressRing from '@/components/ui/ProgressRing.vue'
 import { studentApi } from '@/api'
+import { mediaUrl } from '@/api/client'
 import { useToast } from '@/composables/useToast'
 
 const route = useRoute()
@@ -90,7 +101,7 @@ const toast = useToast()
 const m = ref(null)
 const slot = ref('')
 const pending = ref(null)
-const canRequest = computed(() => m.value?.available && !pending.value)
+const canRequest = computed(() => m.value?.available && !pending.value && !m.value?.isMyMentor)
 
 onMounted(async () => {
   try {

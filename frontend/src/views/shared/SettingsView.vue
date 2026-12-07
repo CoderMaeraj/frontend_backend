@@ -8,19 +8,59 @@
     </div>
 
     <div class="stack">
-      <form class="card stack" @submit.prevent="saveAccount">
+      <section class="card stack">
         <h3>Account</h3>
-        <div class="flex items-center gap-4">
-          <UiAvatar :src="auth.user?.avatar" :name="form.name" :size="60" />
-          <div><b>{{ form.name }}</b><p class="small muted">{{ roleLabel }}</p></div>
+
+        <!-- Profile photo (every role) -->
+        <div class="flex items-center gap-4 wrap">
+          <UiAvatar :src="auth.user?.avatar" :name="form.name" :size="72" />
+          <div class="grow">
+            <b>{{ form.name }}</b>
+            <p class="small muted">{{ roleLabel }}</p>
+            <div class="flex items-center gap-2 mt-1 wrap">
+              <button type="button" class="btn btn-outline btn-sm" :disabled="photoBusy" @click="fileInput.click()">
+                <span v-if="photoBusy" class="spinner" /><template v-else><Camera /> {{ auth.user?.avatar ? 'Change photo' : 'Upload photo' }}</template>
+              </button>
+              <button v-if="auth.user?.avatar" type="button" class="btn btn-ghost btn-sm" :disabled="photoBusy" @click="removePhoto"><Trash2 /> Remove</button>
+            </div>
+            <p class="tiny muted mt-1">PNG, JPG, GIF or WebP, up to 2 MB.</p>
+          </div>
+          <input ref="fileInput" type="file" accept="image/png,image/jpeg,image/gif,image/webp" hidden @change="onPhoto" />
         </div>
-        <div class="grid grid-2">
-          <div class="field"><label class="label">Full name</label><input v-model="form.name" class="input" :disabled="!canEdit" /></div>
-          <div class="field"><label class="label">Email</label><input v-model="form.email" class="input" type="email" :disabled="!canEdit" /></div>
-        </div>
-        <p v-if="!canEdit" class="small muted">The administrator account is configured on the server.</p>
-        <div v-else class="flex justify-end"><button class="btn btn-primary" :disabled="savingAccount"><span v-if="savingAccount" class="spinner" /><template v-else>Save changes</template></button></div>
-      </form>
+
+        <!-- Name & email -->
+        <form class="stack" @submit.prevent="saveAccount">
+          <div class="grid grid-2">
+            <div class="field"><label class="label" for="s-name">Full name</label><input id="s-name" v-model="form.name" class="input" :disabled="!canEdit" /></div>
+            <div class="field">
+              <label class="label" for="s-email">Email</label>
+              <input id="s-email" :value="auth.user?.email" class="input" type="email" disabled />
+              <span class="tiny muted">Your email is your sign-in id and cannot be changed.</span>
+            </div>
+          </div>
+          <p v-if="!canEdit" class="small muted">The administrator's name and password are configured on the server.</p>
+          <div v-else class="flex justify-end">
+            <button class="btn btn-primary" :disabled="!form.name.trim() || form.name.trim() === auth.user?.name || savingAccount">
+              <span v-if="savingAccount" class="spinner" /><template v-else>Save changes</template>
+            </button>
+          </div>
+        </form>
+
+        <!-- Password -->
+        <form v-if="canEdit" class="stack" @submit.prevent="changePw">
+          <div class="divider" />
+          <h4>Change password</h4>
+          <div class="grid grid-2">
+            <div class="field"><label class="label" for="s-pw-cur">Current password</label><input id="s-pw-cur" v-model="pw.current" class="input" type="password" autocomplete="current-password" /></div>
+            <div class="field">
+              <label class="label" for="s-pw-new">New password</label>
+              <input id="s-pw-new" v-model="pw.next" class="input" type="password" autocomplete="new-password" />
+              <span class="tiny muted">At least 6 characters.</span>
+            </div>
+          </div>
+          <div class="flex justify-end"><button class="btn btn-outline" :disabled="!pw.current || pw.next.length < 6 || savingPw"><span v-if="savingPw" class="spinner" /><template v-else>Update password</template></button></div>
+        </form>
+      </section>
 
       <div class="card">
         <h3>Notifications</h3>
@@ -32,31 +72,25 @@
           </div>
         </div>
       </div>
-
-      <form v-if="canEdit" class="card stack" @submit.prevent="changePw">
-        <h3>Change password</h3>
-        <div class="grid grid-2">
-          <div class="field"><label class="label">Current password</label><input v-model="pw.current" class="input" type="password" /></div>
-          <div class="field"><label class="label">New password</label><input v-model="pw.next" class="input" type="password" /></div>
-        </div>
-        <div class="flex justify-end"><button class="btn btn-outline" :disabled="!pw.current || pw.next.length < 6 || savingPw">Update password</button></div>
-      </form>
     </div>
   </div>
 </template>
 
 <script setup>
 import { reactive, ref, computed } from 'vue'
+import { Camera, Trash2 } from '@lucide/vue'
 import UiAvatar from '@/components/ui/UiAvatar.vue'
 import UiToggle from '@/components/ui/UiToggle.vue'
 import { useAuthStore } from '@/stores/auth'
 import { accountApi } from '@/api'
 import { useToast } from '@/composables/useToast'
 
+const MAX_PHOTO_BYTES = 2 * 1024 * 1024
+
 const auth = useAuthStore()
 const toast = useToast()
 const roleLabel = computed(() => ({ student: 'Student', mentor: 'Mentor', admin: 'Programme Admin' })[auth.role])
-const form = reactive({ name: auth.user?.name || '', email: auth.user?.email || '' })
+const form = reactive({ name: auth.user?.name || '' })
 const pw = reactive({ current: '', next: '' })
 const notifs = reactive([
   { key: 'email', label: 'Email updates', text: 'Request and session updates by email', on: false },
@@ -64,18 +98,52 @@ const notifs = reactive([
   { key: 'news', label: 'New resources', text: 'When new guides are published', on: false }
 ])
 
-// Account changes are saved for students and mentors (PATCH /account, PUT /account/password)
+// Name and password changes are for students and mentors (PATCH /account, PUT /account/password).
+// Every role can upload a photo (POST/DELETE /account/photo).
 const canEdit = computed(() => ['student', 'mentor'].includes(auth.role))
 const savingAccount = ref(false)
 const savingPw = ref(false)
+const photoBusy = ref(false)
+const fileInput = ref(null)
+
+async function onPhoto(e) {
+  const file = e.target.files?.[0]
+  e.target.value = '' // allow picking the same file again
+  if (!file) return
+  if (!file.type.startsWith('image/')) return toast.error('Choose an image file')
+  if (file.size > MAX_PHOTO_BYTES) return toast.error('Photo must be at most 2 MB')
+  photoBusy.value = true
+  try {
+    const { user } = await accountApi.uploadPhoto(file)
+    auth.updateUser(user)
+    toast.success('Photo updated')
+  } catch (err) {
+    toast.error(err.message)
+  } finally {
+    photoBusy.value = false
+  }
+}
+
+async function removePhoto() {
+  photoBusy.value = true
+  try {
+    const { user } = await accountApi.removePhoto()
+    auth.updateUser(user)
+    toast.success('Photo removed')
+  } catch (err) {
+    toast.error(err.message)
+  } finally {
+    photoBusy.value = false
+  }
+}
 
 async function saveAccount() {
   if (!canEdit.value) return
   savingAccount.value = true
   try {
-    const { user } = await accountApi.update({ name: form.name, email: form.email })
+    const { user } = await accountApi.update({ name: form.name })
     auth.updateUser(user)
-    Object.assign(form, { name: user.name, email: user.email })
+    form.name = user.name
     toast.success('Account updated')
   } catch (e) {
     toast.error(e.message)
@@ -83,6 +151,7 @@ async function saveAccount() {
     savingAccount.value = false
   }
 }
+
 async function changePw() {
   savingPw.value = true
   try {
