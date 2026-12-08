@@ -1075,12 +1075,26 @@ def test_student_sees_and_ends_mentorship(api, app):
     with app.app_context():
         assert db.session.get(MentorshipSessionHistory, booked_id).status == "CANCELLED"
         assert db.session.get(MentorshipSessionHistory, req_id).status == "CANCELLED"
+    # the chat stays, read-only, on both sides; messages and meetings are refused
+    chat = api.get("/api/student/mentorship", s_token).get_json()
+    assert chat["id"] == mentee_id and chat["status"] == "ended" and chat["canMessage"] is False
+    assert chat["endedBy"] == "student" and chat["endReason"] == "Got the internship"
+    assert chat["slots"] == [] and chat["meetingRequests"] == []
+    assert chat["messages"][-1]["text"] == "Ended the mentorship: Got the internship"
+    assert [c["status"] for c in chat["conversations"]] == ["ended"]
+    assert api.post("/api/student/mentorship/messages", s_token, {"text": "Hi"}).status_code == 409
+    assert api.post("/api/student/mentorship/messages", s_token, {"text": "Hi", "mentorshipId": mentee_id}).status_code == 409
+    assert api.post("/api/student/mentorship/meetings", s_token, {"slot": slot}).status_code == 409
+    convos = api.get("/api/mentor/conversations", m_token).get_json()
+    assert [c["mentee"]["status"] for c in convos] == ["ended"]
+    conv = api.get(f"/api/mentor/conversations/{mentee_id}", m_token)
+    assert conv.status_code == 200 and conv.get_json()["mentee"]["canMessage"] is False
+    assert api.post(f"/api/mentor/conversations/{mentee_id}/messages", m_token, {"text": "Hi"}).status_code == 409
+
     # the student has no active mentorship and can request this mentor again; the mentor's seat is free
-    assert api.get("/api/student/mentorship", s_token).get_json() is None
     assert api.get(f"/api/mentors/{mentor_id}", s_token).get_json()["isMyMentor"] is False
     assert slot in api.get(f"/api/mentors/{mentor_id}", s_token).get_json()["slots"]
     assert api.get("/api/mentor/mentees", m_token).get_json()["list"] == []
-    assert api.get(f"/api/mentor/conversations/{mentee_id}", m_token).status_code == 404
     assert api.post("/api/student/requests", s_token, {"mentorId": mentor_id, "goal": "Jobs"}).status_code == 201
 
 
@@ -1104,5 +1118,261 @@ def test_mentor_ends_mentorship_with_a_mentee(api, app):
     assert mine["active"] == []
     past = mine["past"][0]
     assert (past["status"], past["endedBy"], past["endReason"]) == ("ended", "mentor", "Moving abroad")
-    assert api.get("/api/student/mentorship", s_token).get_json() is None
+    chat = api.get("/api/student/mentorship", s_token).get_json()
+    assert (chat["status"], chat["canMessage"], chat["endedBy"]) == ("ended", False, "mentor")
+    assert api.post("/api/student/mentorship/messages", s_token, {"text": "Hi"}).status_code == 409
     assert api.post(f"/api/student/mentorships/{mentee_id}/end", s_token, {}).status_code == 409
+
+
+# ---------------------------------------------------------------- meeting reminder emails
+
+def _reminder_setup(api, app):
+    """A matched pair whose booked meeting is moved to tomorrow 10:00-11:00 IST. Returns (tokens..., meeting id, start)."""
+    from datetime import datetime, time as dtime
+    from routes.common import IST
+    s_token, m_token, _, mentee_id = matched_pair(api, app)
+    meeting_id = api.get("/api/mentor/mentees", m_token).get_json()["list"][0]["nextMeeting"]["id"]
+    day = today_ist() + timedelta(days=1)
+    _set_meeting(app, meeting_id, day, dtime(10, 0), dtime(11, 0))
+    app.extensions["mail_outbox"] = []
+    return s_token, m_token, mentee_id, meeting_id, datetime.combine(day, dtime(10, 0), tzinfo=IST)
+
+
+def test_meeting_reminders_go_out_a_day_and_an_hour_before(api, app):
+    from notifications import send_due_reminders
+    s_token, m_token, mentee_id, meeting_id, start = _reminder_setup(api, app)
+    outbox = app.extensions["mail_outbox"]
+    with app.app_context():
+        emails = {u.role: u.email for u in User.query.filter(User.role.in_(["student", "mentor"]))}
+        assert send_due_reminders(start - timedelta(hours=30)) == 0  # too early
+        assert send_due_reminders(start - timedelta(hours=23)) == 2  # day reminder: student + mentor
+        assert send_due_reminders(start - timedelta(hours=20)) == 0  # sent only once
+        assert send_due_reminders(start - timedelta(hours=2)) == 0
+        assert send_due_reminders(start - timedelta(minutes=50)) == 2  # hour reminder
+        assert send_due_reminders(start - timedelta(minutes=10)) == 0
+        assert send_due_reminders(start + timedelta(minutes=5)) == 0
+        m = db.session.get(MentorshipSessionHistory, meeting_id)
+        assert m.reminder_day_sent_at and m.reminder_hour_sent_at
+
+    assert len(outbox) == 4
+    day, hour = outbox[:2], outbox[2:]
+    assert {x["To"] for x in day} == {emails["student"], emails["mentor"]} == {x["To"] for x in hour}
+    assert all("tomorrow" in x["Subject"] for x in day)
+    assert all(x["Subject"].startswith("Starting soon") for x in hour)
+    to_student = next(x for x in day if x["To"] == emails["student"])
+    body = to_student.get_body(("plain",)).get_content()
+    assert "Rohit Mentor" in body and "10:00 AM – 11:00 AM IST" in body and "not shared yet" in body
+    assert f"/student/messages?mentorship={mentee_id}" in body
+    to_mentor = next(x for x in day if x["To"] == emails["mentor"])
+    assert "Ananya Student" in to_mentor.get_body(("plain",)).get_content()
+    assert f"/mentor/messages/{mentee_id}" in to_mentor.get_body(("plain",)).get_content()
+
+
+def test_meeting_reminder_includes_the_link_and_skips_the_day_one_when_late(api, app):
+    from notifications import send_due_reminders
+    _, m_token, _, meeting_id, start = _reminder_setup(api, app)
+    assert api.put(f"/api/mentor/meetings/{meeting_id}/link", m_token, {"link": "https://meet.google.com/abc-defg-hij"}).status_code == 200
+    with app.app_context():
+        assert send_due_reminders(start - timedelta(minutes=30)) == 2  # straight to the hour reminder
+        assert send_due_reminders(start - timedelta(minutes=20)) == 0  # and the day one is never sent after it
+    outbox = app.extensions["mail_outbox"]
+    assert len(outbox) == 2 and all("in 30 minutes" in x.get_body(("plain",)).get_content() for x in outbox)
+    assert all("https://meet.google.com/abc-defg-hij" in x.get_body(("plain",)).get_content() for x in outbox)
+
+
+def test_no_meeting_reminders_after_the_mentorship_ends(api, app):
+    from notifications import send_due_reminders
+    _, m_token, mentee_id, _, start = _reminder_setup(api, app)
+    assert api.post(f"/api/mentor/mentees/{mentee_id}/end", m_token, {}).status_code == 200  # cancels the meeting
+    with app.app_context():
+        assert send_due_reminders(start - timedelta(hours=20)) == 0
+        assert send_due_reminders(start - timedelta(minutes=30)) == 0
+    assert app.extensions["mail_outbox"] == []
+
+
+def test_email_reminders_can_be_turned_off_and_on_in_settings(api, app):
+    from notifications import send_due_reminders
+    s_token, m_token, _, meeting_id, start = _reminder_setup(api, app)
+    outbox = app.extensions["mail_outbox"]
+    assert api.get("/api/auth/me", s_token).get_json()["user"]["emailReminders"] is True  # on by default
+    assert api.patch("/api/account", s_token, {"emailReminders": "no"}).status_code == 400
+    r = api.patch("/api/account", s_token, {"emailReminders": False})
+    assert r.status_code == 200 and r.get_json()["user"]["emailReminders"] is False
+    assert api.get("/api/auth/me", s_token).get_json()["user"]["emailReminders"] is False
+    with app.app_context():
+        emails = {u.role: u.email for u in User.query.filter(User.role.in_(["student", "mentor"]))}
+        # student turned them off: only the mentor gets the day reminder
+        assert send_due_reminders(start - timedelta(hours=23)) == 1
+        assert [x["To"] for x in outbox] == [emails["mentor"]]
+    # student turns them back on, mentor turns them off: only the student gets the hour reminder
+    assert api.patch("/api/account", s_token, {"emailReminders": True}).get_json()["user"]["emailReminders"] is True
+    assert api.patch("/api/account", m_token, {"emailReminders": False}).status_code == 200
+    with app.app_context():
+        assert send_due_reminders(start - timedelta(minutes=50)) == 1
+        assert [x["To"] for x in outbox] == [emails["mentor"], emails["student"]]
+
+
+def test_no_reminder_emails_when_both_turned_them_off(api, app):
+    from notifications import send_due_reminders
+    s_token, m_token, _, meeting_id, start = _reminder_setup(api, app)
+    for token in (s_token, m_token):
+        assert api.patch("/api/account", token, {"emailReminders": False}).status_code == 200
+    with app.app_context():
+        assert send_due_reminders(start - timedelta(hours=23)) == 0
+        assert send_due_reminders(start - timedelta(minutes=50)) == 0
+    assert app.extensions["mail_outbox"] == []
+
+
+# ---------------------------------------------------------------- live chat updates and read receipts
+
+def test_chat_updates_without_reload_and_receipts_go_sent_delivered_read(api, app):
+    s_token, m_token, _, mentee_id = matched_pair(api, app)
+    m_updates = f"/api/mentor/conversations/{mentee_id}/updates"
+    s_updates = f"/api/student/mentorship/updates?id={mentee_id}"
+
+    # student sends: one tick until the mentor's app fetches anything
+    msg = api.post("/api/student/mentorship/messages", s_token, {"text": "Hello mentor", "mentorshipId": mentee_id}).get_json()
+    assert msg["status"] == "sent"
+    assert api.get(f"{s_updates}&after={msg['id']}", s_token).get_json()["receipts"][str(msg["id"])] == "sent"
+
+    # the mentor is online elsewhere in the app (badge poll): delivered, still unread
+    assert api.get("/api/messages/unread", m_token).get_json() == {"unread": 1}
+    up = api.get(f"{s_updates}&after={msg['id']}", s_token).get_json()
+    assert up["messages"] == [] and up["receipts"][str(msg["id"])] == "delivered"
+    assert up["state"]["id"] == mentee_id and "messages" not in up["state"]
+
+    # the mentor's open chat polls without read=1 (tab hidden): new message arrives, still only delivered
+    r = api.get(f"{m_updates}?after=0", m_token).get_json()
+    assert [x["text"] for x in r["messages"]][-1] == "Hello mentor" and r["mentee"]["id"] == mentee_id
+    assert api.get(f"{s_updates}&after=0", s_token).get_json()["receipts"][str(msg["id"])] == "delivered"
+    # chat on screen: read -> blue ticks for the student
+    api.get(f"{m_updates}?after={msg['id']}&read=1", m_token)
+    assert api.get(f"{s_updates}&after={msg['id']}", s_token).get_json()["receipts"][str(msg["id"])] == "read"
+    assert api.get("/api/messages/unread", m_token).get_json() == {"unread": 0}
+
+    # mentor replies: the student's poll picks it up incrementally (only messages after the last id)
+    reply = api.post(f"/api/mentor/conversations/{mentee_id}/messages", m_token, {"text": "Hi!"}).get_json()
+    assert reply["status"] == "sent"
+    up = api.get(f"{s_updates}&after={msg['id']}&read=1", s_token).get_json()
+    assert [x["text"] for x in up["messages"]] == ["Hi!"]
+    r = api.get(f"{m_updates}?after={reply['id']}", m_token).get_json()
+    assert r["messages"] == [] and r["receipts"][str(reply["id"])] == "read"
+    assert str(msg["id"]) not in r["receipts"]  # receipts only cover the reader's own messages
+
+    # the student's home page (read=0) does not mark new messages read, only delivered
+    later = api.post(f"/api/mentor/conversations/{mentee_id}/messages", m_token, {"text": "See you"}).get_json()
+    api.get("/api/student/mentorship?read=0", s_token)
+    assert api.get(f"{m_updates}?after={later['id']}", m_token).get_json()["receipts"][str(later["id"])] == "delivered"
+    assert api.get("/api/messages/unread", s_token).get_json() == {"unread": 1}
+
+    # validation / ownership
+    assert api.get(f"{m_updates}?after=abc", m_token).status_code == 400
+    other_m, _ = api.mentor(app, "Other Mentor")
+    assert api.get(m_updates, other_m).status_code == 404
+    other_s, _ = api.student("Other Student")
+    assert api.get(s_updates, other_s).status_code == 404
+    assert api.get("/api/student/mentorship/updates", other_s).get_json() is None  # no chats yet
+
+
+# ---------------------------------------------------------------- live chat over Socket.IO (no polling)
+
+def _socket(app, token):
+    from realtime import socketio
+    return socketio.test_client(app, auth={"token": token})
+
+
+def _events(sock, name=None):
+    got = sock.get_received()
+    return [(e["name"], e["args"][0] if e["args"] else None) for e in got if name is None or e["name"] == name]
+
+
+def test_socket_rejects_missing_or_bad_tokens_and_admins(app, api):
+    assert not _socket(app, None).is_connected()
+    assert not _socket(app, "not-a-token").is_connected()
+    cfg = app.config
+    admin = api.post("/api/auth/login", body={"email": cfg["ADMIN_EMAIL"], "password": cfg["ADMIN_PASSWORD"]}).get_json()["token"]
+    assert not _socket(app, admin).is_connected()  # live chat is for students and mentors
+
+
+def test_socket_pushes_messages_ticks_and_unread_without_polling(api, app):
+    s_token, m_token, _, mentee_id = matched_pair(api, app)
+    # the student writes while the mentor is offline: one tick
+    first = api.post("/api/student/mentorship/messages", s_token, {"text": "Hello", "mentorshipId": mentee_id}).get_json()
+    assert first["status"] == "sent"
+
+    student = _socket(app, s_token)
+    assert student.is_connected()
+    assert ("unread", {"unread": 0}) in _events(student)
+
+    # the mentor's app connects: waiting messages become delivered, the badge count is pushed
+    mentor = _socket(app, m_token)
+    assert mentor.is_connected()
+    assert ("unread", {"unread": 1}) in _events(mentor)
+    status = _events(student, "message:status")
+    assert status and status[-1][1]["receipts"] == {str(first["id"]): "delivered"}
+
+    # a new message is pushed to both sides at once (no request from the mentor)
+    msg = api.post("/api/student/mentorship/messages", s_token, {"text": "Are you there?", "mentorshipId": mentee_id}).get_json()
+    got = _events(mentor)
+    new = [d for n, d in got if n == "message:new"]
+    assert new and new[-1]["message"]["text"] == "Are you there?" and new[-1]["message"]["status"] == "sent"
+    assert new[-1]["mentorId"] and new[-1]["studentId"]
+    assert ("unread", {"unread": 2}) in got
+    assert [d["message"]["id"] for n, d in _events(student) if n == "message:new"] == [msg["id"]]  # the sender's other tabs
+
+    # the mentor's app acknowledges it over the socket: two grey ticks
+    mentor.emit("seen", {"ids": [msg["id"]], "read": False})
+    assert _events(student, "message:status")[-1][1]["receipts"] == {str(msg["id"]): "delivered"}
+    # the chat is on screen: blue ticks, and the mentor's badge drops
+    mentor.emit("seen", {"ids": [first["id"], msg["id"]], "read": True})
+    assert _events(student, "message:status")[-1][1]["receipts"] == {str(first["id"]): "read", str(msg["id"]): "read"}
+    assert ("unread", {"unread": 0}) in _events(mentor)
+    r = api.get(f"/api/mentor/conversations/{mentee_id}/updates?after=0", m_token).get_json()
+    assert r["receipts"] == {}  # the mentor sent nothing; the student's view agrees:
+    assert api.get(f"/api/student/mentorship/updates?id={mentee_id}", s_token).get_json()["receipts"][str(msg["id"])] == "read"
+
+    # opening the chat over HTTP marks read too and the sender hears about it
+    reply = api.post(f"/api/mentor/conversations/{mentee_id}/messages", m_token, {"text": "Yes!"}).get_json()
+    assert ("unread", {"unread": 1}) in _events(student)
+    api.get(f"/api/student/mentorship?id={mentee_id}", s_token)
+    assert _events(mentor, "message:status")[-1][1]["receipts"] == {str(reply["id"]): "read"}
+
+    # acknowledging nothing new, or messages that are not yours, pushes nothing and changes nothing
+    mentor.emit("seen", {"ids": [msg["id"]], "read": True})
+    student.emit("seen", {"ids": [msg["id"]], "read": True})  # the student's own message
+    mentor.emit("seen", {"ids": "bad"})
+    assert _events(student, "message:status") == [] and _events(mentor, "message:status") == []
+    other_s, _ = api.student("Nosy Student")
+    nosy = _socket(app, other_s)
+    nosy.emit("seen", {"ids": [reply["id"]], "read": True})
+    assert _events(nosy, "message:new") == []
+    assert _events(mentor, "message:status") == []
+
+
+def test_socket_pushes_chat_state_to_the_other_side_only(api, app):
+    s_token, m_token, _, mentee_id = matched_pair(api, app)
+    finish_first_meeting(app, mentee_id)  # the first meeting blocks new requests until it has taken place
+    student, mentor = _socket(app, s_token), _socket(app, m_token)
+    student.get_received(), mentor.get_received()
+
+    slot = api.get(f"/api/student/mentorship?id={mentee_id}", s_token).get_json()["slots"][0]
+    assert api.post("/api/student/mentorship/meetings", s_token, {"slot": slot, "mentorshipId": mentee_id}).status_code == 201
+    m_got, s_got = _events(mentor), _events(student)
+    assert [n for n, _ in m_got].count("chat:state") == 1 and "message:new" in [n for n, _ in m_got]
+    assert "chat:state" not in [n for n, _ in s_got]  # the student made the change and already has it
+
+    meeting = api.get(f"/api/mentor/conversations/{mentee_id}", m_token).get_json()["mentee"]["meetingRequests"][0]
+    student.get_received()
+    api.patch(f"/api/mentor/meetings/{meeting['id']}", m_token, {"status": "accepted"})
+    assert "chat:state" in [n for n, _ in _events(student)]
+
+    # a failed write (rolled back) pushes nothing
+    mentor.get_received()
+    assert api.post("/api/student/mentorship/meetings", s_token, {"slot": slot, "mentorshipId": mentee_id}).status_code == 409
+    assert _events(mentor) == []
+
+    # ending the mentorship: the mentor's chat list learns about it at once
+    student.get_received()
+    api.post(f"/api/mentor/mentees/{mentee_id}/end", m_token, {})
+    s_got = [n for n, _ in _events(student)]
+    assert "chat:state" in s_got and "message:new" in s_got

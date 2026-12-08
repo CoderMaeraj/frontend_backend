@@ -12,21 +12,9 @@
         <h3>Account</h3>
 
         <!-- Profile photo (every role) -->
-        <div class="flex items-center gap-4 wrap">
-          <UiAvatar :src="auth.user?.avatar" :name="form.name" :size="72" />
-          <div class="grow">
-            <b>{{ form.name }}</b>
-            <p class="small muted">{{ roleLabel }}</p>
-            <div class="flex items-center gap-2 mt-1 wrap">
-              <button type="button" class="btn btn-outline btn-sm" :disabled="photoBusy" @click="fileInput.click()">
-                <span v-if="photoBusy" class="spinner" /><template v-else><Camera /> {{ auth.user?.avatar ? 'Change photo' : 'Upload photo' }}</template>
-              </button>
-              <button v-if="auth.user?.avatar" type="button" class="btn btn-ghost btn-sm" :disabled="photoBusy" @click="removePhoto"><Trash2 /> Remove</button>
-            </div>
-            <p class="tiny muted mt-1">PNG, JPG, GIF or WebP, up to 2 MB.</p>
-          </div>
-          <input ref="fileInput" type="file" accept="image/png,image/jpeg,image/gif,image/webp" hidden @change="onPhoto" />
-        </div>
+        <ProfilePhotoEditor layout="horizontal" :name="form.name" :size="72">
+          <div><b>{{ form.name }}</b><p class="small muted">{{ roleLabel }}</p></div>
+        </ProfilePhotoEditor>
 
         <!-- Name & email -->
         <form class="stack" @submit.prevent="saveAccount">
@@ -64,10 +52,23 @@
 
       <div class="card">
         <h3>Notifications</h3>
-        <p class="small muted mt-1">Notifications are not available yet.</p>
+        <p class="small muted mt-1">{{ canEdit ? `Emails go to ${auth.user?.email}.` : 'Notifications are not available yet.' }}</p>
         <div class="stack mt-4">
+          <!-- Meeting reminder emails: saved straight away (PATCH /account { emailReminders }) -->
+          <div v-if="canEdit" class="row">
+            <div class="grow">
+              <b class="small">Meeting reminders</b>
+              <p class="tiny muted">An email a day before and an hour before each booked meeting</p>
+            </div>
+            <span v-if="savingReminders" class="spinner" />
+            <UiToggle
+              :model-value="remindersOn" :disabled="savingReminders"
+              :aria-label="remindersOn ? 'Turn off meeting reminder emails' : 'Turn on meeting reminder emails'"
+              @update:model-value="setReminders"
+            />
+          </div>
           <div v-for="n in notifs" :key="n.key" class="row">
-            <div class="grow"><b class="small">{{ n.label }}</b><p class="tiny muted">{{ n.text }}</p></div>
+            <div class="grow"><b class="small">{{ n.label }}</b><p class="tiny muted">{{ n.text }} · not available yet</p></div>
             <UiToggle v-model="n.on" disabled />
           </div>
         </div>
@@ -78,14 +79,11 @@
 
 <script setup>
 import { reactive, ref, computed } from 'vue'
-import { Camera, Trash2 } from '@lucide/vue'
-import UiAvatar from '@/components/ui/UiAvatar.vue'
+import ProfilePhotoEditor from '@/components/ProfilePhotoEditor.vue'
 import UiToggle from '@/components/ui/UiToggle.vue'
 import { useAuthStore } from '@/stores/auth'
 import { accountApi } from '@/api'
 import { useToast } from '@/composables/useToast'
-
-const MAX_PHOTO_BYTES = 2 * 1024 * 1024
 
 const auth = useAuthStore()
 const toast = useToast()
@@ -94,48 +92,30 @@ const form = reactive({ name: auth.user?.name || '' })
 const pw = reactive({ current: '', next: '' })
 const notifs = reactive([
   { key: 'email', label: 'Email updates', text: 'Request and session updates by email', on: false },
-  { key: 'reminder', label: 'Session reminders', text: 'A reminder 1 hour before each session', on: false },
   { key: 'news', label: 'New resources', text: 'When new guides are published', on: false }
 ])
+
+// Meeting reminder emails (on unless the user turned them off; older sessions may lack the field)
+const remindersOn = computed(() => auth.user?.emailReminders !== false)
+const savingReminders = ref(false)
+async function setReminders(on) {
+  savingReminders.value = true
+  try {
+    const { user } = await accountApi.update({ emailReminders: on })
+    auth.updateUser(user)
+    toast.success(on ? 'Meeting reminder emails turned on' : 'Meeting reminder emails turned off')
+  } catch (e) {
+    toast.error(e.message)
+  } finally {
+    savingReminders.value = false
+  }
+}
 
 // Name and password changes are for students and mentors (PATCH /account, PUT /account/password).
 // Every role can upload a photo (POST/DELETE /account/photo).
 const canEdit = computed(() => ['student', 'mentor'].includes(auth.role))
 const savingAccount = ref(false)
 const savingPw = ref(false)
-const photoBusy = ref(false)
-const fileInput = ref(null)
-
-async function onPhoto(e) {
-  const file = e.target.files?.[0]
-  e.target.value = '' // allow picking the same file again
-  if (!file) return
-  if (!file.type.startsWith('image/')) return toast.error('Choose an image file')
-  if (file.size > MAX_PHOTO_BYTES) return toast.error('Photo must be at most 2 MB')
-  photoBusy.value = true
-  try {
-    const { user } = await accountApi.uploadPhoto(file)
-    auth.updateUser(user)
-    toast.success('Photo updated')
-  } catch (err) {
-    toast.error(err.message)
-  } finally {
-    photoBusy.value = false
-  }
-}
-
-async function removePhoto() {
-  photoBusy.value = true
-  try {
-    const { user } = await accountApi.removePhoto()
-    auth.updateUser(user)
-    toast.success('Photo removed')
-  } catch (err) {
-    toast.error(err.message)
-  } finally {
-    photoBusy.value = false
-  }
-}
 
 async function saveAccount() {
   if (!canEdit.value) return

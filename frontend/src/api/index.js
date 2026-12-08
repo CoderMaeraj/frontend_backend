@@ -29,7 +29,7 @@ export const accountApi = {
   // GET /options -> { careerGoals: [{ name, description }], skills: [name], academicLevels: [name] }
   getOptions: () => http({ url: '/options' }),
 
-  // PATCH /account  { name } -> { user }   (the email address cannot be changed)
+  // PATCH /account  { name?, emailReminders? } -> { user }   (the email address cannot be changed)
   update: (data) => http({ url: '/account', method: 'PATCH', data }),
 
   // POST /account/photo  multipart { photo } -> { user }   (every role; PNG/JPG/GIF/WebP, max 2 MB)
@@ -41,6 +41,9 @@ export const accountApi = {
 
   // DELETE /account/photo -> { user }
   removePhoto: () => http({ url: '/account/photo', method: 'DELETE' }),
+
+  // GET /messages/unread -> { unread }   (students and mentors; also marks their incoming messages delivered)
+  getUnread: () => http({ url: '/messages/unread' }),
 
   // PUT /account/password  { currentPassword, newPassword } -> { message }
   changePassword: (currentPassword, newPassword) =>
@@ -86,11 +89,20 @@ export const studentApi = {
   // PATCH /student/requests/:id/cancel
   cancelRequest: (id) => http({ url: `/student/requests/${id}/cancel`, method: 'PATCH' }),
 
-  // GET /student/mentorship -> active mentorship (mentor, session, chat, action items) or null
-  getMentorship: () => http({ url: '/student/mentorship' }),
+  // GET /student/mentorship?id=&read= -> a mentorship chat (mentor, session, chat, action items) or null
+  //   no id: the active one, else the latest ended one. { status, canMessage, endDate, endedBy, endReason, conversations }
+  //   Marks the mentor's messages read, unless read is 0 (pages that only peek at the mentorship).
+  getMentorship: (id, { read = true } = {}) =>
+    http({ url: '/student/mentorship', params: { ...(id ? { id } : {}), ...(read ? {} : { read: 0 }) } }),
 
-  // POST /student/mentorship/messages  { text }
-  sendMessage: (text) => http({ url: '/student/mentorship/messages', method: 'POST', data: { text } }),
+  // GET /student/mentorship/updates?id=&after=&read=1 -> { messages (new), receipts: { id: status }, state } | null
+  //   polled while the chat is open; read=1 when the chat is on screen
+  getMentorshipUpdates: (id, after, read) =>
+    http({ url: '/student/mentorship/updates', params: { id, after, ...(read ? { read: 1 } : {}) } }),
+
+  // POST /student/mentorship/messages  { text, mentorshipId? }   (409 once the mentorship has ended)
+  sendMessage: (text, mentorshipId) =>
+    http({ url: '/student/mentorship/messages', method: 'POST', data: { text, ...(mentorshipId ? { mentorshipId } : {}) } }),
 
   // PATCH /student/mentorship  { actionItems: [{ id, done }] } | { completed: true, sessionId }   (only after the session's end time)
   updateMentorship: (data) => http({ url: '/student/mentorship', method: 'PATCH', data }),
@@ -103,7 +115,8 @@ export const studentApi = {
   endMentorship: (id, reason = '') => http({ url: `/student/mentorships/${id}/end`, method: 'POST', data: { reason } }),
 
   // POST /student/mentorship/meetings  { slot } -> mentorship   (ask the current mentor for another meeting)
-  requestMeeting: (slot) => http({ url: '/student/mentorship/meetings', method: 'POST', data: { slot } }),
+  requestMeeting: (slot, mentorshipId) =>
+    http({ url: '/student/mentorship/meetings', method: 'POST', data: { slot, ...(mentorshipId ? { mentorshipId } : {}) } }),
 
   // PATCH /student/mentorship/meetings/:id/cancel -> mentorship   (withdraw a pending meeting request)
   cancelMeeting: (id) => http({ url: `/student/mentorship/meetings/${id}/cancel`, method: 'PATCH' })
@@ -144,11 +157,16 @@ export const mentorApi = {
   // POST /mentor/mentees/:id/end  { reason? } -> { list, capacity }   (:id = mentorship id; cancels upcoming meetings)
   endMentee: (id, reason = '') => http({ url: `/mentor/mentees/${id}/end`, method: 'POST', data: { reason } }),
 
-  // GET /mentor/conversations -> [{ mentee, lastMessage, unread }]
+  // GET /mentor/conversations -> [{ mentee, lastMessage, unread }]   (active first, then ended: mentee.status / canMessage)
   getConversations: () => http({ url: '/mentor/conversations' }),
 
   // GET /mentor/conversations/:menteeId -> { mentee, messages }
   getConversation: (menteeId) => http({ url: `/mentor/conversations/${menteeId}` }),
+
+  // GET /mentor/conversations/:menteeId/updates?after=&read=1 -> { messages (new), receipts: { id: status }, mentee }
+  //   polled while the chat is open; read=1 when the chat is on screen
+  getConversationUpdates: (menteeId, after, read) =>
+    http({ url: `/mentor/conversations/${menteeId}/updates`, params: { after, ...(read ? { read: 1 } : {}) } }),
 
   // POST /mentor/conversations/:menteeId/messages  { text }
   sendMessage: (menteeId, text) => http({ url: `/mentor/conversations/${menteeId}/messages`, method: 'POST', data: { text } }),

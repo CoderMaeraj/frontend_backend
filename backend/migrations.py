@@ -21,6 +21,11 @@ MIGRATIONS = [
     ("session_summary", "title", ""),
     ("mentorship", "ended_by", ""),
     ("mentorship", "end_reason", ""),
+    ("users", "email_reminders", "NOT NULL DEFAULT 1"),
+    ("message", "delivered_at", ""),
+    ("message", "read_at", ""),
+    ("mentorship_session_history", "reminder_day_sent_at", ""),
+    ("mentorship_session_history", "reminder_hour_sent_at", ""),
 ]
 
 

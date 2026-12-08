@@ -93,10 +93,10 @@ const f = reactive({ q: '', domain: '', availability: '' })
 
 onMounted(async () => {
   try {
-    const [p, m, s, r] = await Promise.all([studentApi.getProfile(), studentApi.getMentors(), studentApi.getMentorship(), studentApi.getRequests()])
+    const [p, m, s, r] = await Promise.all([studentApi.getProfile(), studentApi.getMentors(), studentApi.getMentorship(null, { read: false }), studentApi.getRequests()])
     profile.value = p
     top.value = m.slice(0, 3)
-    ship.value = s
+    ship.value = s?.status === 'active' ? s : null // an ended mentorship's chat is still returned; it is not "current"
     requests.value = r
   } catch (e) {
     toast.error(e.message)

@@ -19,6 +19,7 @@
         >
           <component :is="item.icon" />
           <span>{{ item.label }}</span>
+          <span v-if="item.to.endsWith('/messages') && unreadCount" class="nav-badge" :aria-label="`${unreadCount} unread messages`">{{ unreadCount > 99 ? '99+' : unreadCount }}</span>
         </RouterLink>
       </nav>
 
@@ -86,10 +87,15 @@ import {
 import AppLogo from './AppLogo.vue'
 import UiAvatar from '@/components/ui/UiAvatar.vue'
 import { useAuthStore } from '@/stores/auth'
+import { connectLive, unreadCount } from '@/composables/useLiveChat'
 
 const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
+
+// Live chat connection (students and mentors): the backend pushes new messages, ticks and the unread
+// count for the "Messages" badge, so nothing is polled. Connecting also marks waiting messages delivered.
+watch(() => [auth.token, auth.user?.role], ([token, role]) => connectLive(token, role), { immediate: true })
 
 const layout = computed(() => route.meta.layout)
 const isAdmin = computed(() => layout.value === 'admin')
@@ -142,7 +148,7 @@ function search() {
 watch(() => route.query.q, (v) => (q.value = v || ''), { immediate: true })
 
 function logout() {
-  auth.logout()
+  auth.logout() // also closes the live connection and clears the badge
   router.push('/login')
 }
 
@@ -241,4 +247,5 @@ const vClickOutside = {
   .content { padding: 20px 16px; }
   .user-meta, .chev { display: none; }
 }
+.nav-badge { margin-left: auto; min-width: 20px; height: 20px; padding: 0 6px; border-radius: 10px; background: var(--primary); color: #fff; font-size: 11px; font-weight: 700; display: grid; place-items: center; line-height: 1; }
 </style>

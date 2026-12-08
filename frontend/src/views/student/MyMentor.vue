@@ -47,7 +47,7 @@
           </div>
 
           <div class="actions mt-4">
-            <RouterLink to="/student/messages" class="btn btn-primary btn-sm"><MessageSquare /> Open chat</RouterLink>
+            <RouterLink :to="{ path: '/student/messages', query: { mentorship: e.mentorshipId } }" class="btn btn-primary btn-sm"><MessageSquare /> Open chat</RouterLink>
             <RouterLink :to="`/student/mentors/${e.mentor.id}`" class="btn btn-outline btn-sm">View profile</RouterLink>
             <span class="grow" />
             <button type="button" class="btn btn-danger-outline btn-sm" @click="askEnd(e)"><UserX /> End mentorship</button>
@@ -67,6 +67,7 @@
                 </p>
               </div>
               <StatusBadge :status="e.status" />
+              <RouterLink :to="{ path: '/student/messages', query: { mentorship: e.mentorshipId } }" class="btn btn-ghost btn-sm" :title="`Read your chat with ${e.mentor.name}`"><MessageSquare /> View chat</RouterLink>
             </div>
           </div>
         </section>
@@ -77,7 +78,7 @@
       <div v-if="ending" class="stack-sm">
         <p class="small">This will:</p>
         <ul class="small consequences">
-          <li>end your mentorship with {{ firstName(ending) }} and close your chat,</li>
+          <li>end your mentorship with {{ firstName(ending) }} and close messaging (your chat stays readable),</li>
           <li v-if="ending.nextMeeting || ending.pendingMeetingRequests">cancel your upcoming meetings and meeting requests,</li>
           <li>free your place so you can request another mentor.</li>
         </ul>

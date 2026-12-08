@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia'
 import { authApi } from '@/api'
 import { storage } from '@/api/client'
+import { disconnectLive } from '@/composables/useLiveChat'
 
 const HOME = { student: '/student', mentor: '/mentor', admin: '/admin' }
 // Profile-completion page per role. Until the backend says the profile is complete,
@@ -57,6 +58,7 @@ export const useAuthStore = defineStore('auth', {
       storage.set('mc_user', JSON.stringify(this.user))
     },
     logout() {
+      disconnectLive()
       this.token = null
       this.user = null
       storage.remove('mc_token')

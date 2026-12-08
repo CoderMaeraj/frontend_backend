@@ -6,7 +6,7 @@
 import re
 from datetime import datetime
 
-from flask import Blueprint, current_app, g, jsonify
+from flask import Blueprint, current_app, g, jsonify, request
 
 from auth_utils import approved_mentor_required, profile_completion, roles_required
 from models import (
@@ -17,10 +17,10 @@ from models import (
 from routes.common import (
     MAX_END_REASON, active_mentee_count, active_mentorships_query, ago, ApiError, career_goal_by_name,
     career_path_payload, completed_session_count, end_mentorship, fmt_date, fmt_hhmm, fmt_range, join_info,
-    json_body, latest_summary, linkedin_value, meeting_has_ended, meeting_payload, mentorship_progress,
+    after_id_arg, json_body, latest_summary, linkedin_value, mark_delivered, mark_read, meeting_has_ended, meeting_payload, mentorship_progress,
     message_payload, open_meeting_requests, opt_int, opt_str, parse_display_date, parse_hhmm,
     register_error_handler, request_slot_label, session_when, skills_by_name, slot_is_taken, slot_label,
-    student_course, student_profile_payload, today_ist, upcoming_session, utcnow,
+    student_course, student_profile_payload, thread_updates, today_ist, upcoming_session, utcnow,
 )
 
 mentor_bp = Blueprint("mentor", __name__, url_prefix="/api/mentor")
@@ -29,7 +29,7 @@ register_error_handler(mentor_bp)
 PLATFORM_TIMEZONE = "IST"
 MAX_CAPACITY = 10
 MAX_CAREER_STEPS = 20
-MAX_RANGES_PER_DAY = 10
+MAX_RANGES_PER_DAY = 48  # a full day of 30-minute slots
 MAX_ACTION_ITEMS = 20
 MAX_MESSAGE = 2000
 MEET_LINK_RE = re.compile(r"^https?://\S+$", re.I)
@@ -353,10 +353,16 @@ def student_profile(student_id):
 
 def _mentee_payload(ms):
     s = ms.student
-    nxt = upcoming_session(ms)
+    active = ms.status == MentorshipStatus.ACTIVE
+    nxt = upcoming_session(ms) if active else None
     note = latest_summary(ms)
     return {
         "id": ms.id,  # mentorship id; used in /conversations/:menteeId
+        "status": ms.status.lower(),  # active / ended / completed
+        "canMessage": active,  # ended mentorships keep their chat, read-only
+        "endDate": fmt_date(ms.end_date),
+        "endedBy": ms.ended_by,
+        "endReason": ms.end_reason,
         "studentId": s.student_id,
         "name": s.user.name,
         "avatar": s.user.user_photo,
@@ -367,7 +373,7 @@ def _mentee_payload(ms):
         "lastNote": note.summary if note else None,
         "progress": mentorship_progress(ms),
         "startDate": ms.start_date.isoformat(),
-        "meetingRequests": [meeting_payload(s) for s in open_meeting_requests(ms)],  # waiting for this mentor
+        "meetingRequests": [meeting_payload(s) for s in open_meeting_requests(ms)] if active else [],  # waiting for this mentor
         # next booked meeting that has not ended (with join times), or None
         "nextMeeting": {**meeting_payload(nxt), **join_info(nxt)} if nxt else None,
     }
@@ -384,11 +390,39 @@ def _active_mentorships():
     return active_mentorships_query(mentor_id=_me().mentor_id).order_by(Mentorship.start_date, Mentorship.id).all()
 
 
-def _own_mentorship(mentorship_id):
+ENDED_CHAT_MESSAGE = "This mentorship has ended. You can read the chat, but messaging and meetings are closed."
+
+
+def _own_mentorship(mentorship_id, active_only=True):
+    """This mentor's mentorship. Writes need it active (ended ones answer 409); reading a chat does not."""
     ms = db.session.get(Mentorship, mentorship_id)
-    if not ms or ms.mentor.mentor_id != _me().mentor_id or ms.status != MentorshipStatus.ACTIVE:
+    if not ms or ms.mentor.mentor_id != _me().mentor_id:
         raise ApiError("Mentee not found", 404)
+    if active_only and ms.status != MentorshipStatus.ACTIVE:
+        raise ApiError(ENDED_CHAT_MESSAGE, 409)
     return ms
+
+
+def _chat_mentorships():
+    """One conversation per student this mentor has mentored: the active mentorship if there is one,
+    else the latest ended/completed one. Active first (oldest first, as before), then most recently ended."""
+    rows = (
+        Mentorship.query.join(MentoringRequest, Mentorship.request_id == MentoringRequest.id)
+        .filter(MentoringRequest.mentor_id == _me().mentor_id)
+        .order_by(Mentorship.start_date.desc(), Mentorship.id.desc())
+        .all()
+    )
+    by_student = {}
+    for ms in rows:
+        cur = by_student.get(ms.student.student_id)
+        if cur is None or (ms.status == MentorshipStatus.ACTIVE and cur.status != MentorshipStatus.ACTIVE):
+            by_student[ms.student.student_id] = ms
+    active = sorted((x for x in by_student.values() if x.status == MentorshipStatus.ACTIVE), key=lambda x: (x.start_date, x.id))
+    ended = sorted(
+        (x for x in by_student.values() if x.status != MentorshipStatus.ACTIVE),
+        key=lambda x: (x.end_date or x.start_date, x.id), reverse=True,
+    )
+    return active + ended
 
 
 @mentor_bp.get("/mentees")
@@ -468,9 +502,12 @@ def _thread(ms):
 @mentor_bp.get("/conversations")
 @approved_mentor_required
 def conversations():
-    """GET /api/mentor/conversations -> [{ mentee, lastMessage, unread }] for active mentees"""
+    """GET /api/mentor/conversations -> [{ mentee, lastMessage, unread }]: active mentees first, then
+    mentees whose mentorship has ended (mentee.status 'ended', read-only)"""
+    mark_delivered(Role.MENTOR, mentor_id=_me().mentor_id)  # the mentor's app has fetched them
+    db.session.commit()
     out = []
-    for ms in _active_mentorships():
+    for ms in _chat_mentorships():
         last = _thread(ms).order_by(Message.sent_date.desc(), Message.id.desc()).first()
         unread = _thread(ms).filter_by(sender=Role.STUDENT, is_read=False).count()
         out.append({"mentee": _mentee_payload(ms), "lastMessage": message_payload(last) if last else None, "unread": unread})
@@ -480,17 +517,37 @@ def conversations():
 @mentor_bp.get("/conversations/<int:mentee_id>")
 @approved_mentor_required
 def conversation(mentee_id):
-    """GET /api/mentor/conversations/:menteeId -> { mentee, messages } (marks the student's messages read)"""
-    ms = _own_mentorship(mentee_id)
-    _thread(ms).filter_by(sender=Role.STUDENT, is_read=False).update({"is_read": True})
+    """GET /api/mentor/conversations/:menteeId -> { mentee, messages } (marks the student's messages read;
+    ended mentorships can still be read)"""
+    ms = _own_mentorship(mentee_id, active_only=False)
+    mark_read(Role.MENTOR, ms.student.student_id, ms.mentor.mentor_id)
     db.session.commit()
     return jsonify(_conversation_payload(ms))
+
+
+@mentor_bp.get("/conversations/<int:mentee_id>/updates")
+@approved_mentor_required
+def conversation_updates(mentee_id):
+    """GET /api/mentor/conversations/:menteeId/updates?after=<last message id>&read=1
+    -> { messages: [new ones], receipts: { id: sent|delivered|read } for the mentor's messages, mentee }
+
+    Polled while the chat is open. read=1 (the chat is on screen) marks the student's messages read;
+    otherwise they are only marked delivered.
+    """
+    ms = _own_mentorship(mentee_id, active_only=False)
+    after = after_id_arg()
+    if request.args.get("read") == "1":
+        mark_read(Role.MENTOR, ms.student.student_id, ms.mentor.mentor_id)
+    else:
+        mark_delivered(Role.MENTOR, ms.student.student_id, ms.mentor.mentor_id)
+    db.session.commit()
+    return jsonify({**thread_updates(Role.MENTOR, ms.student.student_id, ms.mentor.mentor_id, after), "mentee": _mentee_payload(ms)})
 
 
 @mentor_bp.post("/conversations/<int:mentee_id>/messages")
 @approved_mentor_required
 def send_message(mentee_id):
-    """POST /api/mentor/conversations/:menteeId/messages { text } -> 201 message"""
+    """POST /api/mentor/conversations/:menteeId/messages { text } -> 201 message (409 once the mentorship has ended)"""
     data = json_body()
     text = opt_str(data, "text", "Message", MAX_MESSAGE, required=True)
     ms = _own_mentorship(mentee_id)

@@ -12,6 +12,14 @@
       <div v-if="!form" class="stack"><div v-for="i in 4" :key="i" class="skeleton" style="height: 60px" /></div>
 
       <template v-else>
+        <!-- User.user_photo (saved immediately via /account/photo) -->
+        <div class="field">
+          <span class="label">Profile photo <span class="muted">(optional)</span></span>
+          <ProfilePhotoEditor class="photo-box" layout="horizontal" :size="80">
+            <b>{{ auth.user?.name }}</b>
+          </ProfilePhotoEditor>
+        </div>
+
         <!-- Degree type -->
         <div class="field">
           <span class="label">Are you pursuing a single or dual degree?</span>
@@ -118,6 +126,7 @@ import { ref, reactive, computed, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { ArrowRight, Check, Briefcase, Building2, GraduationCap, Laptop, Lightbulb, CircleCheck, Layers, LockKeyhole, Target } from '@lucide/vue'
 import ChipPicker from '@/components/ChipPicker.vue'
+import ProfilePhotoEditor from '@/components/ProfilePhotoEditor.vue'
 import { studentApi } from '@/api'
 import { DEGREES } from '@/constants'
 import { useOptions } from '@/composables/useOptions'
@@ -214,6 +223,7 @@ async function save() {
 .type.active { border-color: var(--primary); background: var(--primary-50); box-shadow: 0 0 0 4px rgba(var(--primary-rgb), 0.14); }
 .type-ic { width: 26px; height: 26px; color: var(--primary); margin-bottom: 2px; transition: transform 0.4s var(--ease); }
 .type.active .type-ic { transform: scale(1.12) rotate(-6deg); }
+.photo-box { padding: 14px; border-radius: 12px; background: var(--surface-2); }
 .second { padding: 14px; border-radius: 12px; background: var(--surface-2); }
 .invalid { border-color: var(--danger); }
 

@@ -12,7 +12,7 @@ from flask import Blueprint, current_app, g, jsonify, request, send_from_directo
 from auth_utils import roles_required, user_payload
 from models import ACADEMIC_LEVELS, CareerGoal, Role, Skill, db
 from routes.auth import MIN_PASSWORD
-from routes.common import ApiError, json_body, opt_str, register_error_handler
+from routes.common import ApiError, incoming_messages, json_body, mark_delivered, opt_str, register_error_handler
 
 account_bp = Blueprint("account", __name__, url_prefix="/api")
 register_error_handler(account_bp)
@@ -46,9 +46,10 @@ def options():
 @account_bp.patch("/account")
 @roles_required(*STUDENT_OR_MENTOR, complete_profile=False)
 def update_account():
-    """PATCH /api/account { name? } -> { user }
+    """PATCH /api/account { name?, emailReminders? } -> { user }
 
     The email address is the login id and cannot be changed; sending the current email is allowed.
+    emailReminders (true/false) turns the meeting reminder emails on or off for this user.
     """
     data = json_body()
     user = g.user
@@ -58,8 +59,31 @@ def update_account():
             raise ApiError("Email address cannot be changed")
     if "name" in data:
         user.name = opt_str(data, "name", "Name", 120, required=True)
+    if "emailReminders" in data:
+        if not isinstance(data["emailReminders"], bool):
+            raise ApiError("emailReminders must be true or false")
+        user.email_reminders = data["emailReminders"]
     db.session.commit()
     return jsonify({"user": user_payload(user)})
+
+
+@account_bp.get("/messages/unread")
+@roles_required(*STUDENT_OR_MENTOR, complete_profile=False)
+def unread_messages():
+    """GET /api/messages/unread -> { unread } (messages to this user not read yet, across all chats)
+
+    Polled by the app while the user is signed in, so the sender sees two ticks (delivered)
+    as soon as the recipient is online, even before they open the chat.
+    """
+    user = g.user
+    ids = {"student_id": user.student.student_id} if user.role == Role.STUDENT and user.student else (
+        {"mentor_id": user.mentor.mentor_id} if user.role == Role.MENTOR and user.mentor else None
+    )
+    if ids is None:
+        return jsonify({"unread": 0})
+    mark_delivered(user.role, **ids)
+    db.session.commit()
+    return jsonify({"unread": incoming_messages(user.role, **ids).filter_by(is_read=False).count()})
 
 
 @account_bp.put("/account/password")

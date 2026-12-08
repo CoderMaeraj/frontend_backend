@@ -24,8 +24,15 @@ def _user_from_request():
     header = request.headers.get("Authorization", "")
     if not header.startswith("Bearer "):
         return None, "Missing authorization token"
+    return user_from_token(header[7:])
+
+
+def user_from_token(token):
+    """(user, None) for a valid token of an existing, active account; otherwise (None, error message)."""
+    if not isinstance(token, str) or not token:
+        return None, "Missing authorization token"
     try:
-        payload = jwt.decode(header[7:], current_app.config["SECRET_KEY"], algorithms=["HS256"])
+        payload = jwt.decode(token, current_app.config["SECRET_KEY"], algorithms=["HS256"])
     except jwt.ExpiredSignatureError:
         return None, "Session expired, please sign in again"
     except jwt.InvalidTokenError:
@@ -133,6 +140,7 @@ def user_payload(user):
         "role": user.role,
         "avatar": user.user_photo,
         "accountStatus": user.account_status,
+        "emailReminders": bool(user.email_reminders),
         "createdAt": user.created_at.isoformat() if user.created_at else None,
         "profileCompletion": completion,
         "profileComplete": completion >= current_app.config["PROFILE_COMPLETION_THRESHOLD"],

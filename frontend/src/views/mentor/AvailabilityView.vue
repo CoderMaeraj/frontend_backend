@@ -43,7 +43,7 @@
         <div class="card-head week-head">
           <div>
             <h3><Clock class="head-ic" /> Weekly availability</h3>
-            <p class="small muted">Set your available days and mentoring hours for each day of the week</p>
+            <p class="small muted">Pick your available days and add half-hour slots for each day of the week</p>
           </div>
           <span class="small muted">{{ activeDays }} day(s) · {{ totalHours }} hrs/week · {{ a.timezone || 'IST' }}</span>
         </div>
@@ -60,16 +60,16 @@
                 <div v-for="(r, ri) in d.ranges" :key="r._k" class="range-wrap">
                   <div class="range">
                     <label class="tl">From:</label>
-                    <input v-model="r.start" type="time" step="900" class="input time-in" :class="{ bad: r.error }" :aria-label="`${d.day} start time`" @change="validate(d)" />
+                    <input v-model="r.start" type="time" step="1800" class="input time-in" :class="{ bad: r.error }" :aria-label="`${d.day} start time`" @change="validate(d)" />
                     <span class="dash">–</span>
                     <label class="tl">To:</label>
-                    <input v-model="r.end" type="time" step="900" class="input time-in" :class="{ bad: r.error }" :aria-label="`${d.day} end time`" @change="validate(d)" />
-                    <button v-if="ri === 0" type="button" class="btn btn-ghost btn-icon btn-sm" :aria-label="`Add time range on ${d.day}`" @click="addRange(d)"><Plus /></button>
-                    <button v-else type="button" class="btn btn-ghost btn-icon btn-sm del" :aria-label="`Remove time range on ${d.day}`" @click="removeRange(d, ri)"><Trash2 /></button>
+                    <input v-model="r.end" type="time" step="1800" class="input time-in" :class="{ bad: r.error }" :aria-label="`${d.day} end time`" @change="validate(d)" />
+                    <button type="button" class="btn btn-ghost btn-icon btn-sm del" :disabled="d.ranges.length <= 1" :title="d.ranges.length <= 1 ? 'Keep at least one slot, or switch the day off' : 'Remove slot'" :aria-label="`Remove slot on ${d.day}`" @click="removeRange(d, ri)"><Trash2 /></button>
                   </div>
                   <span v-if="r.error" class="tiny err">{{ r.error }}</span>
                 </div>
               </TransitionGroup>
+              <button type="button" class="btn btn-outline btn-sm add-slot" :disabled="!canAdd(d)" :aria-label="`Add half-hour slot on ${d.day}`" @click="addRange(d)"><Plus /> Add 30-min slot</button>
             </div>
             <span v-else class="small muted unavailable">Unavailable</span>
           </div>
@@ -103,7 +103,7 @@ onMounted(async () => {
     // deep copy so edits don't touch the store until saved; _k is a local render key
     schedule: (data.schedule || []).map((d) => ({
       ...d,
-      ranges: (d.ranges?.length ? d.ranges : [{ start: '09:00', end: '17:00' }]).map((r) => ({ ...r, _k: ++k, error: '' }))
+      ranges: (d.ranges?.length ? d.ranges : [{ start: '09:00', end: '09:30' }]).map((r) => ({ ...r, _k: ++k, error: '' }))
     }))
   }
   a.value.schedule.forEach(validate)
@@ -133,15 +133,27 @@ function validate(d) {
   }
 }
 
+const SLOT_MIN = 30
+const MAX_SLOTS_PER_DAY = 48 // keep in sync with MAX_RANGES_PER_DAY in backend/routes/mentor.py
+const DAY_END = 23 * 60 + 59 // last minute a <input type="time"> can hold
+
+// next half-hour slot starts where the latest slot on that day ends (fallback 09:00)
+function nextSlotStart(d) {
+  const ends = d.ranges.map((r) => toMin(r.end)).filter((m) => !Number.isNaN(m))
+  return ends.length ? Math.max(...ends) : 9 * 60
+}
+
+const canAdd = (d) => d.ranges.length < MAX_SLOTS_PER_DAY && nextSlotStart(d) + SLOT_MIN <= DAY_END + 1
+
 function addRange(d) {
-  // start new range 1h after the latest end on that day (fallback 09:00), 1h long
-  const lastEnd = Math.max(...d.ranges.map((r) => toMin(r.end) || 0), 8 * 60)
-  const start = Math.min(lastEnd + 60, 22 * 60)
-  d.ranges.push({ start: toTime(start), end: toTime(Math.min(start + 60, 23 * 60 + 45)), _k: ++k, error: '' })
+  if (!canAdd(d)) return
+  const start = nextSlotStart(d)
+  d.ranges.push({ start: toTime(start), end: toTime(Math.min(start + SLOT_MIN, DAY_END)), _k: ++k, error: '' })
   validate(d)
 }
 
 function removeRange(d, i) {
+  if (d.ranges.length <= 1) return
   d.ranges.splice(i, 1)
   validate(d)
 }
@@ -196,7 +208,10 @@ async function save() {
 .time-in.bad { border-color: var(--danger); background: var(--danger-bg); }
 .time-in::-webkit-calendar-picker-indicator { cursor: pointer; opacity: 0.7; }
 .del { color: var(--danger); }
-.del:hover { background: var(--danger-bg); }
+.del:hover:not(:disabled) { background: var(--danger-bg); }
+.del:disabled { opacity: 0.35; cursor: not-allowed; }
+.add-slot { align-self: flex-start; display: inline-flex; align-items: center; gap: 6px; margin-left: 48px; }
+.add-slot svg { width: 15px; height: 15px; }
 .err { color: var(--danger); padding-left: 48px; }
 @media (max-width: 600px) { .cap { flex-direction: column; align-items: stretch; } }
 @media (max-width: 760px) {

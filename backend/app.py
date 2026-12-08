@@ -6,6 +6,8 @@ from sqlalchemy import event
 from sqlalchemy.engine import Engine
 
 import migrations
+import notifications
+import realtime
 from config import Config
 from models import db
 from routes import BLUEPRINTS
@@ -26,6 +28,7 @@ def create_app(config_class=Config):
 
     db.init_app(app)
     CORS(app, resources={r"/api/*": {"origins": app.config["CORS_ORIGINS"]}})
+    realtime.init_app(app)  # Socket.IO at /socket.io: live chat messages, ticks and unread counts
 
     for bp in BLUEPRINTS:
         app.register_blueprint(bp)
@@ -33,6 +36,13 @@ def create_app(config_class=Config):
     with app.app_context():
         db.create_all()
         migrations.upgrade()  # add columns introduced after the tables were first created
+
+    # Meeting reminder emails: a background checker starts with the first request, so CLI commands,
+    # tests and the debug reloader's watcher process never run it.
+    if app.config["REMINDERS_ENABLED"] and not app.testing:
+        @app.before_request
+        def _start_reminders():
+            notifications.start_reminder_scheduler(app)
 
     @app.get("/api/health")
     def health():
@@ -67,6 +77,12 @@ def create_app(config_class=Config):
         added = migrations.upgrade()
         print("Added: " + ", ".join(added) if added else "Database schema is up to date.")
 
+    @app.cli.command("send-reminders")
+    def send_reminders_command():
+        """Email the meeting reminders that are due now (a day / an hour before). Safe to run from cron."""
+        n = notifications.send_due_reminders()
+        print(f"Sent {n} reminder email(s).")
+
     @app.cli.command("reset-db")
     def reset_db_command():
         """Drop and recreate all tables, then seed."""
@@ -82,4 +98,5 @@ def create_app(config_class=Config):
 app = create_app()
 
 if __name__ == "__main__":
-    app.run(debug=True, port=5000)
+    # `python app.py` and `flask --app app run` both serve the REST API and the Socket.IO endpoint.
+    realtime.socketio.run(app, debug=True, port=5000, allow_unsafe_werkzeug=True)

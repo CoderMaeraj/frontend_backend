@@ -66,7 +66,7 @@
       <div v-if="ending" class="stack-sm">
         <p class="small">This will:</p>
         <ul class="small consequences">
-          <li>end your mentorship with {{ firstName(ending) }} and close your conversation,</li>
+          <li>end your mentorship with {{ firstName(ending) }} and close messaging and meeting booking (the conversation stays readable in Messages),</li>
           <li v-if="ending.nextMeeting || ending.meetingRequests?.length">cancel your upcoming meetings and meeting requests with them,</li>
           <li>free a space, so you can accept a new mentee.</li>
         </ul>

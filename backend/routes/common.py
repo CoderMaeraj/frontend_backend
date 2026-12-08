@@ -6,10 +6,11 @@ from datetime import datetime, time, timedelta, timezone
 from flask import jsonify, request
 from sqlalchemy import and_, func, or_
 
+import realtime
 from auth_utils import is_profile_complete
 from models import (
     DAYS_OF_WEEK, AccountStatus, ActionItem, ActionItemStatus, CareerGoal, MentoringRequest, Mentorship,
-    MentorshipSessionHistory, MentorshipStatus, Message, SessionStatus, SessionSummary, Skill, db,
+    MentorshipSessionHistory, MentorshipStatus, Message, Role, SessionStatus, SessionSummary, Skill, db,
 )
 
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -456,6 +457,13 @@ def request_slot_label(req):
     return None
 
 
+def message_status(msg):
+    """Receipt shown to the sender: sent (one tick), delivered (two ticks), read (two blue ticks)."""
+    if msg.is_read:
+        return "read"
+    return "delivered" if msg.delivered_at else "sent"
+
+
 def message_payload(msg):
     return {
         "id": msg.id,
@@ -463,7 +471,80 @@ def message_payload(msg):
         "text": msg.message,
         "time": chat_time(msg.sent_date),
         "sentAt": msg.sent_date.isoformat() + "Z",
+        "status": message_status(msg),
     }
+
+
+# ---------------------------------------------------------------- message receipts & live updates
+
+def incoming_messages(reader_role, student_id=None, mentor_id=None):
+    """Messages addressed to the reader (sent by the other side), optionally in one thread."""
+    q = Message.query.filter(Message.sender != reader_role)
+    if student_id is not None:
+        q = q.filter(Message.student_id == student_id)
+    if mentor_id is not None:
+        q = q.filter(Message.mentor_id == mentor_id)
+    return q
+
+
+def _set_receipts(reader_role, query, values, status):
+    """Apply a receipt update to `query` (the reader's incoming messages) and queue the live
+    events: the senders get the new tick status, and the reader's unread count is refreshed when
+    messages became read. Returns the number of messages changed."""
+    rows = query.with_entities(Message.id, Message.student_id, Message.mentor_id).all()
+    if not rows:
+        return 0
+    ids = [r.id for r in rows]
+    for start in range(0, len(ids), 500):  # keep the IN (...) list short
+        Message.query.filter(Message.id.in_(ids[start:start + 500])).update(values, synchronize_session=False)
+    threads = {}
+    for mid, sid, tid in rows:
+        threads.setdefault((sid, tid), {})[str(mid)] = status
+    for (sid, tid), receipts in threads.items():
+        realtime.queue_receipts(reader_role, sid, tid, receipts)
+        if status == "read":
+            realtime.queue_unread(reader_role, sid if reader_role == Role.STUDENT else tid)
+    return len(ids)
+
+
+def mark_delivered(reader_role, student_id=None, mentor_id=None, ids=None):
+    """The reader's app has received their messages: they are now delivered (two grey ticks)."""
+    q = incoming_messages(reader_role, student_id, mentor_id).filter(Message.delivered_at.is_(None))
+    if ids is not None:
+        q = q.filter(Message.id.in_(ids))
+    return _set_receipts(reader_role, q, {"delivered_at": utcnow()}, "delivered")
+
+
+def mark_read(reader_role, student_id, mentor_id, ids=None):
+    """The reader has this conversation on screen: its messages to them are read (two blue ticks)."""
+    now = utcnow()
+    q = incoming_messages(reader_role, student_id, mentor_id).filter(Message.is_read.is_(False))
+    if ids is not None:
+        q = q.filter(Message.id.in_(ids))
+    return _set_receipts(
+        reader_role, q, {"is_read": True, "read_at": now, "delivered_at": func.coalesce(Message.delivered_at, now)}, "read"
+    )
+
+
+def after_id_arg():
+    """?after=<message id> for incremental chat updates (0 = from the start)."""
+    raw = request.args.get("after", "0")
+    if not raw.isdigit():
+        raise ApiError("after must be a message id")
+    return int(raw)
+
+
+def thread_updates(reader_role, student_id, mentor_id, after):
+    """{ messages: new messages after `after`, receipts: { id: status } for the reader's own messages }"""
+    thread = Message.query.filter_by(student_id=student_id, mentor_id=mentor_id)
+    new = thread.filter(Message.id > after).order_by(Message.sent_date, Message.id).all()
+    own = thread.filter(Message.sender == reader_role).with_entities(
+        Message.id, Message.is_read, Message.delivered_at
+    )
+    receipts = {
+        str(mid): "read" if is_read else "delivered" if delivered else "sent" for mid, is_read, delivered in own
+    }
+    return {"messages": [message_payload(m) for m in new], "receipts": receipts}
 
 
 def meeting_payload(s):

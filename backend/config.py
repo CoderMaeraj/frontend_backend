@@ -29,6 +29,22 @@ class Config:
     MAX_PHOTO_BYTES = int(os.getenv("MAX_PHOTO_BYTES", str(2 * 1024 * 1024)))  # 2 MB
     MAX_CONTENT_LENGTH = 5 * 1024 * 1024  # hard cap on any request body
 
+    # Outgoing email (meeting reminders). Without MAIL_SERVER, emails are only written to the log.
+    MAIL_SERVER = os.getenv("MAIL_SERVER", "")
+    MAIL_PORT = int(os.getenv("MAIL_PORT", "587"))
+    MAIL_USERNAME = os.getenv("MAIL_USERNAME", "")
+    MAIL_PASSWORD = os.getenv("MAIL_PASSWORD", "")
+    MAIL_USE_TLS = os.getenv("MAIL_USE_TLS", "true").lower() == "true"  # STARTTLS (port 587)
+    MAIL_USE_SSL = os.getenv("MAIL_USE_SSL", "false").lower() == "true"  # implicit TLS (port 465)
+    MAIL_FROM = os.getenv("MAIL_FROM", "MentorConnect <no-reply@mentorconnect.local>")
+    MAIL_TIMEOUT = int(os.getenv("MAIL_TIMEOUT", "15"))
+
+    # Meeting reminders: emailed to the student and the mentor a day and an hour before each booked meeting.
+    # The server checks every REMINDER_CHECK_SECONDS; or run `flask --app app send-reminders` from cron.
+    REMINDERS_ENABLED = os.getenv("REMINDERS_ENABLED", "true").lower() == "true"
+    REMINDER_CHECK_SECONDS = int(os.getenv("REMINDER_CHECK_SECONDS", "60"))
+    FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:5173").rstrip("/")  # links in the emails
+
     # Seeded admin account (created by `flask --app app seed`).
     ADMIN_EMAIL = os.getenv("ADMIN_EMAIL", "admin@mentorconnect.local")
     ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "Admin@123")

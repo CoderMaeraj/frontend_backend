@@ -15,9 +15,7 @@
 
     <form v-else class="card stack" novalidate @submit.prevent="save">
       <div class="top">
-        <div class="photo-col">
-          <UiAvatar :src="form.avatar" :name="form.name" :size="104" />
-        </div>
+        <ProfilePhotoEditor class="photo-col" :name="form.name" :size="104" />
         <div class="grid grid-2 grow">
           <div class="field">
             <label class="label" for="m-name">Full name</label>
@@ -139,7 +137,7 @@
 import { ref, reactive, computed, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { Sparkles, Trash2, Plus, X, Check, Search, LockKeyhole, Hourglass, CircleX } from '@lucide/vue'
-import UiAvatar from '@/components/ui/UiAvatar.vue'
+import ProfilePhotoEditor from '@/components/ProfilePhotoEditor.vue'
 import { mentorApi } from '@/api'
 import { useOptions } from '@/composables/useOptions'
 import { useAuthStore } from '@/stores/auth'
@@ -181,7 +179,6 @@ onMounted(async () => {
   auth.updateUser({ name: p.name, approved: p.approved, approvalStatus: p.approvalStatus, profileCompletion: p.profileCompletion, profileComplete: p.profileComplete })
   form.value = {
     name: p.name || '',
-    avatar: p.avatar || null,
     workRole: p.workRole || '',
     company: p.company || '',
     workJoiningYear: p.workJoiningYear || null,
@@ -231,9 +228,9 @@ function validate() {
 
 async function save() {
   if (!validate()) return toast.error('Please fill in the required details')
-  const { avatar: _avatar, ...fields } = form.value // no photo upload in the backend yet
+  // the photo is saved on its own by ProfilePhotoEditor (POST/DELETE /account/photo)
   const data = {
-    ...fields,
+    ...form.value,
     bio: form.value.bio.trim(),
     // MentorCareerPath rows; step_number follows the order on screen
     careerPath: form.value.careerPath
@@ -257,7 +254,7 @@ async function save() {
 
 <style scoped>
 .top { display: flex; gap: 28px; align-items: flex-start; }
-.photo-col { display: flex; flex-direction: column; align-items: center; gap: 12px; }
+.photo-col { flex-shrink: 0; width: 180px; }
 .path { display: flex; flex-direction: column; gap: 10px; padding-left: 22px; border-left: 2px solid var(--primary-100); margin-left: 6px; }
 .path-item { position: relative; display: grid; grid-template-columns: 1.2fr 1.2fr 0.7fr 0.9fr auto; gap: 8px; align-items: center; }
 .invalid { border-color: var(--danger); }
@@ -278,6 +275,7 @@ async function save() {
 label.chip { cursor: pointer; }
 @media (max-width: 760px) {
   .top { flex-direction: column; align-items: stretch; }
+  .photo-col { width: auto; }
   .path-item { grid-template-columns: 1fr 1fr; }
 }
 </style>

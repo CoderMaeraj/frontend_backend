@@ -10,6 +10,7 @@ from models import (
     StudentSkill, User, db,
 )
 from routes.common import (
+    after_id_arg, mark_delivered, mark_read, thread_updates,
     MAX_END_REASON, accepting_requests, active_mentorships_query, ApiError, career_goal_by_name, end_mentorship,
     fmt_date, fmt_day_date, fmt_range, fmt_time, join_info, json_body, latest_summary, linkedin_value,
     meeting_has_ended, meeting_payload, mentor_brief, mentor_card, mentor_is_discoverable, message_payload,
@@ -263,6 +264,49 @@ def _current_mentorship():
     )
 
 
+ENDED_CHAT_MESSAGE = "This mentorship has ended. You can read your chat, but messaging and meeting requests are closed."
+
+
+def _chat_mentorships():
+    """One entry per mentor the student has chatted with: the active mentorship if there is one,
+    else the latest ended/completed one. Active chats first, then the most recently ended."""
+    rows = (
+        Mentorship.query.join(MentoringRequest, Mentorship.request_id == MentoringRequest.id)
+        .filter(MentoringRequest.student_id == _me().student_id)
+        .order_by(Mentorship.start_date.desc(), Mentorship.id.desc())
+        .all()
+    )
+    by_mentor = {}
+    for ms in rows:
+        cur = by_mentor.get(ms.mentor.mentor_id)
+        if cur is None or (ms.status == MentorshipStatus.ACTIVE and cur.status != MentorshipStatus.ACTIVE):
+            by_mentor[ms.mentor.mentor_id] = ms
+    return sorted(
+        by_mentor.values(),
+        key=lambda ms: (ms.status != MentorshipStatus.ACTIVE, -(ms.end_date or ms.start_date).toordinal(), -ms.id),
+    )
+
+
+def _own_mentorship(mentorship_id):
+    if isinstance(mentorship_id, bool) or not isinstance(mentorship_id, int):
+        raise ApiError("mentorshipId must be a number")
+    ms = db.session.get(Mentorship, mentorship_id)
+    if not ms or ms.request.student_id != _me().student_id:
+        raise ApiError("Mentorship not found", 404)
+    return ms
+
+
+def _writable_mentorship(mentorship_id=None, missing="You do not have an active mentorship"):
+    """The mentorship a write applies to: the one named by mentorshipId (it must be active), else the
+    current active one. Ended mentorships are read-only: no messages, meetings or updates."""
+    ms = _own_mentorship(mentorship_id) if mentorship_id is not None else _current_mentorship()
+    if not ms:
+        raise ApiError(missing, 409)
+    if ms.status != MentorshipStatus.ACTIVE:
+        raise ApiError(ENDED_CHAT_MESSAGE, 409)
+    return ms
+
+
 def _display_session(ms):
     """The next booked session, otherwise the most recent booked/completed one (requests are not sessions yet)."""
     return upcoming_session(ms) or (
@@ -284,7 +328,7 @@ def _action_items(ms):
     )
 
 
-def _mentorship_payload(ms):
+def _mentorship_payload(ms, with_messages=True):
     mentor = ms.mentor
     student = ms.student
     session = _display_session(ms)
@@ -292,12 +336,29 @@ def _mentorship_payload(ms):
         Message.query.filter_by(student_id=student.student_id, mentor_id=mentor.mentor_id)
         .order_by(Message.sent_date, Message.id)
         .all()
-    )
+    ) if with_messages else None
     summary = latest_summary(ms)
+    active = ms.status == MentorshipStatus.ACTIVE
     return {
         "id": ms.id,
-        "status": ms.status.lower(),
+        "status": ms.status.lower(),  # active / ended / completed
+        "canMessage": active,  # ended mentorships keep their chat, read-only
         "startDate": ms.start_date.isoformat(),
+        "endDate": fmt_date(ms.end_date),
+        "endedBy": ms.ended_by,
+        "endReason": ms.end_reason,
+        # every chat the student has (one per mentor), so ended ones stay reachable
+        "conversations": [
+            {
+                "mentorshipId": c.id, "mentorId": c.mentor.mentor_id, "status": c.status.lower(),
+                "mentorName": c.mentor.user.name,
+                "avatar": c.mentor.user.user_photo,
+                "unread": Message.query.filter_by(
+                    student_id=student.student_id, mentor_id=c.mentor.mentor_id, sender=Role.MENTOR, is_read=False
+                ).count(),
+            }
+            for c in _chat_mentorships()
+        ],
         "goal": ms.request.goal.goal_name if ms.request.goal else None,
         "mentor": mentor_card(mentor, student),
         "session": {
@@ -308,7 +369,7 @@ def _mentorship_payload(ms):
             "status": session.status.lower() if session else None,
             **(join_info(session) if session else {"startsAt": None, "endsAt": None, "joinFrom": None}),
         },
-        "messages": [message_payload(m) for m in messages],
+        **({"messages": [message_payload(m) for m in messages]} if with_messages else {}),
         "notes": summary.summary if summary else None,
         "actionItems": [
             {"id": a.id, "text": a.description, "done": a.status == ActionItemStatus.COMPLETED} for a in _action_items(ms)
@@ -320,36 +381,71 @@ def _mentorship_payload(ms):
         "meetingRequests": [
             meeting_payload(s)
             for s in open_meeting_requests(ms, (SessionStatus.REQUESTED, SessionStatus.DECLINED))
-        ],
-        "slots": upcoming_slots(mentor),  # open slots the student can ask for
+        ] if active else [],
+        "slots": upcoming_slots(mentor) if active else [],  # open slots the student can ask for
         # a booked meeting that has not ended yet blocks new meeting requests
-        "hasUpcomingMeeting": upcoming_session(ms) is not None,
+        "hasUpcomingMeeting": active and upcoming_session(ms) is not None,
     }
 
 
 @student_bp.get("/student/mentorship")
 @roles_required(Role.STUDENT)
 def get_mentorship():
-    """GET /api/student/mentorship -> active mentorship (mentor, session, chat, action items) or null"""
-    ms = _current_mentorship()
-    if ms:
-        # Opening the conversation marks the mentor's messages as read.
-        Message.query.filter_by(
-            student_id=ms.student.student_id, mentor_id=ms.mentor.mentor_id, sender=Role.MENTOR, is_read=False
-        ).update({"is_read": True})
-        db.session.commit()
+    """GET /api/student/mentorship?id=&read= -> a mentorship chat (mentor, session, chat, action items) or null
+
+    Without id: the active mentorship, else the most recently ended one (read-only, canMessage false),
+    so a chat is not lost when the mentorship ends. With id: that mentorship of this student.
+    Opening the chat marks the mentor's messages read; read=0 (e.g. the home page) only marks them delivered.
+    """
+    ms = _requested_chat()
+    mark_delivered(Role.STUDENT, student_id=_me().student_id)  # the student's app has fetched them
+    if ms and request.args.get("read") != "0":
+        mark_read(Role.STUDENT, ms.student.student_id, ms.mentor.mentor_id)
+    db.session.commit()
     return jsonify(_mentorship_payload(ms) if ms else None)
+
+
+def _requested_chat():
+    raw_id = request.args.get("id")
+    if raw_id:
+        if not raw_id.isdigit():
+            raise ApiError("id must be a number")
+        return _own_mentorship(int(raw_id))
+    chats = _chat_mentorships()
+    return chats[0] if chats else None
+
+
+@student_bp.get("/student/mentorship/updates")
+@roles_required(Role.STUDENT)
+def mentorship_updates():
+    """GET /api/student/mentorship/updates?id=<mentorship id>&after=<last message id>&read=1
+    -> { messages: [new ones], receipts: { id: sent|delivered|read } for the student's messages, state } or null
+
+    Polled while the chat is open. `state` is the mentorship without its messages (meeting requests,
+    session, status...). read=1 (the chat is on screen) marks the mentor's messages read; otherwise
+    they are only marked delivered.
+    """
+    ms = _requested_chat()
+    after = after_id_arg()
+    mark_delivered(Role.STUDENT, student_id=_me().student_id)
+    if ms and request.args.get("read") == "1":
+        mark_read(Role.STUDENT, ms.student.student_id, ms.mentor.mentor_id)
+    db.session.commit()
+    if not ms:
+        return jsonify(None)
+    return jsonify({
+        **thread_updates(Role.STUDENT, ms.student.student_id, ms.mentor.mentor_id, after),
+        "state": _mentorship_payload(ms, with_messages=False),
+    })
 
 
 @student_bp.post("/student/mentorship/messages")
 @roles_required(Role.STUDENT)
 def send_message():
-    """POST /api/student/mentorship/messages { text } -> 201 message"""
+    """POST /api/student/mentorship/messages { text, mentorshipId? } -> 201 message (409 once the mentorship has ended)"""
     data = json_body()
     text = opt_str(data, "text", "Message", MAX_MESSAGE, required=True)
-    ms = _current_mentorship()
-    if not ms:
-        raise ApiError("Messaging is enabled once a mentor accepts your request", 409)
+    ms = _writable_mentorship(data.get("mentorshipId"), "Messaging is enabled once a mentor accepts your request")
     msg = Message(
         student_id=ms.student.student_id, mentor_id=ms.mentor.mentor_id, message=text, sender=Role.STUDENT
     )
@@ -369,9 +465,9 @@ def update_mentorship():
     data = json_body()
     if "actionItems" not in data and "completed" not in data:
         raise ApiError("Nothing to update: send actionItems and/or completed")
-    ms = _current_mentorship()
-    if not ms:
+    if data.get("mentorshipId") is None and not _current_mentorship():
         raise ApiError("You do not have an active mentorship", 404)
+    ms = _writable_mentorship(data.get("mentorshipId"))
 
     if "actionItems" in data:
         items = data["actionItems"]
@@ -444,9 +540,9 @@ def request_meeting():
     pending or a booked meeting is still ahead (or in progress).
     """
     data = json_body()
-    ms = _current_mentorship()
-    if not ms:
-        raise ApiError("You can request meetings once a mentor accepts your mentorship request", 409)
+    ms = _writable_mentorship(
+        data.get("mentorshipId"), "You can request meetings once a mentor accepts your mentorship request"
+    )
     if not data.get("slot"):
         raise ApiError("Pick a slot for the meeting")
     if open_meeting_requests(ms):
@@ -478,10 +574,12 @@ def request_meeting():
 @roles_required(Role.STUDENT)
 def cancel_meeting_request(meeting_id):
     """PATCH /api/student/mentorship/meetings/:id/cancel -> mentorship (withdraws a pending request)"""
-    ms = _current_mentorship()
     meeting = db.session.get(MentorshipSessionHistory, meeting_id)
-    if not ms or not meeting or meeting.mentorship_id != ms.id:
+    ms = meeting.mentorship if meeting else None
+    if not ms or ms.request.student_id != _me().student_id:
         raise ApiError("Meeting request not found", 404)
+    if ms.status != MentorshipStatus.ACTIVE:
+        raise ApiError(ENDED_CHAT_MESSAGE, 409)
     if meeting.status != SessionStatus.REQUESTED:
         raise ApiError("Only pending meeting requests can be withdrawn", 409)
     meeting.status = SessionStatus.CANCELLED

@@ -1,4 +1,5 @@
 const BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:5000/api'
+export const API_BASE_URL = BASE_URL
 
 // Uploaded files (e.g. profile photos) are stored as paths like 'uploads/avatars/x.png' that the API serves.
 export const mediaUrl = (src) => (src && src.startsWith('uploads/') ? `${BASE_URL}/${src}` : src)

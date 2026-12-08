@@ -23,21 +23,23 @@
             :key="c.mentee.id"
             :to="`/mentor/messages/${c.mentee.id}`"
             class="convo"
-            :class="{ active: String(c.mentee.id) === activeId }"
+            :class="{ active: String(c.mentee.id) === activeId, ended: !c.mentee.canMessage }"
           >
-            <UiAvatar :src="c.mentee.avatar" :name="c.mentee.name" :size="42" online />
+            <UiAvatar :src="c.mentee.avatar" :name="c.mentee.name" :size="42" :online="c.mentee.canMessage" />
             <div class="grow min0">
               <div class="flex justify-between gap-2">
                 <b class="small truncate">{{ c.mentee.name }}</b>
                 <span class="tiny muted nowrap">{{ c.lastMessage?.time }}</span>
               </div>
-              <p v-if="c.mentee.meetingRequests?.length" class="tiny meet-flag"><CalendarClock /> Meeting request</p>
+              <p v-if="!c.mentee.canMessage" class="tiny muted truncate"><span class="badge badge-gray mini">Ended</span> {{ c.mentee.endDate }}</p>
+              <p v-else-if="c.mentee.meetingRequests?.length" class="tiny meet-flag"><CalendarClock /> Meeting request</p>
               <p v-else-if="['live', 'nolink'].includes(joinStatus(c.mentee.nextMeeting, now).state)" class="tiny meet-flag live"><Video /> Meeting live now</p>
               <p v-else class="tiny muted truncate">
-                <template v-if="c.lastMessage">{{ c.lastMessage.from === 'mentor' ? 'You: ' : '' }}{{ c.lastMessage.text }}</template>
+                <template v-if="c.lastMessage"><MessageTicks v-if="c.lastMessage.from === 'mentor'" class="preview-ticks" :status="c.lastMessage.status" />{{ c.lastMessage.text }}</template>
                 <template v-else>No messages yet</template>
               </p>
             </div>
+            <span v-if="c.unread && String(c.mentee.id) !== activeId" class="unread" :aria-label="`${c.unread} unread`">{{ c.unread }}</span>
           </RouterLink>
           <p v-if="!filtered.length" class="small muted center">No mentees match "{{ q }}"</p>
         </div>
@@ -48,13 +50,25 @@
       <div v-else class="stack fade-up" :class="{ 'hide-sm': !activeId }">
         <div class="card mentee-head">
           <RouterLink to="/mentor/messages" class="btn btn-ghost btn-icon btn-sm back" aria-label="Back to conversations"><ArrowLeft /></RouterLink>
-          <UiAvatar :src="chat.mentee.avatar" :name="chat.mentee.name" :size="52" online />
+          <UiAvatar :src="chat.mentee.avatar" :name="chat.mentee.name" :size="52" :online="chat.mentee.canMessage" />
           <div class="grow min0">
             <b>{{ chat.mentee.name }}</b>
             <p class="small muted truncate">{{ [chat.mentee.course, chat.mentee.institute].filter(Boolean).join(' · ') }}</p>
           </div>
-          <StatusBadge status="active" />
+          <StatusBadge :status="chat.mentee.status" />
           <RouterLink to="/mentor/sessions" class="btn btn-outline btn-sm"><CalendarDays /> Sessions</RouterLink>
+        </div>
+
+        <!-- Ended mentorship: chat stays readable, but no messages or meetings -->
+        <div v-if="!chat.mentee.canMessage" class="notice ended-note">
+          <Ban />
+          <div class="grow">
+            <b class="small">Mentorship ended{{ chat.mentee.endDate ? ` on ${chat.mentee.endDate}` : '' }}</b>
+            <p class="tiny">
+              {{ chat.mentee.endedBy === 'mentor' ? 'Ended by you' : chat.mentee.endedBy === 'student' ? `Ended by ${firstName}` : 'This mentorship is closed' }}<template v-if="chat.mentee.endReason">: “{{ chat.mentee.endReason }}”</template>.
+              You can read this conversation, but messaging and meeting booking are closed.
+            </p>
+          </div>
         </div>
 
         <!-- Meeting requests sent by the mentee from their chat -->
@@ -124,13 +138,16 @@
               <TransitionGroup name="msg">
                 <div v-for="(msg, i) in chat.messages" :key="msg.id || i" class="msg" :class="msg.from">
                   <UiAvatar v-if="msg.from === 'student'" :src="chat.mentee.avatar" :name="chat.mentee.name" :size="30" />
-                  <div class="bubble">{{ msg.text }}<span>{{ msg.time }}</span></div>
+                  <div class="bubble">{{ msg.text }}<span>{{ msg.time }}<MessageTicks v-if="msg.from === 'mentor'" :status="msg.status" /></span></div>
                 </div>
               </TransitionGroup>
             </div>
             <form class="composer" @submit.prevent="send">
-              <input v-model="text" class="input" :placeholder="`Message ${chat.mentee.name.split(' ')[0]}...`" :disabled="sending" />
-              <button class="btn btn-primary btn-icon" :disabled="!text.trim() || sending" aria-label="Send"><SendHorizontal /></button>
+              <input
+                v-model="text" class="input" :disabled="sending || !chat.mentee.canMessage"
+                :placeholder="chat.mentee.canMessage ? `Message ${firstName}...` : 'This mentorship has ended. Messaging is closed.'"
+              />
+              <button class="btn btn-primary btn-icon" :disabled="!text.trim() || sending || !chat.mentee.canMessage" aria-label="Send"><SendHorizontal /></button>
             </form>
           </div>
         </div>
@@ -142,11 +159,13 @@
 <script setup>
 import { ref, computed, watch, onMounted, nextTick } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { Search, ArrowLeft, CalendarDays, Target, TrendingUp, SendHorizontal, CalendarClock, Check, Video, ExternalLink, Link2 } from '@lucide/vue'
+import { Search, ArrowLeft, CalendarDays, Target, TrendingUp, SendHorizontal, CalendarClock, Check, Video, ExternalLink, Link2, Ban } from '@lucide/vue'
 import { useNow, joinStatus, safeLink } from '@/composables/useMeetingJoin'
 import UiAvatar from '@/components/ui/UiAvatar.vue'
 import StatusBadge from '@/components/ui/StatusBadge.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
+import MessageTicks from '@/components/ui/MessageTicks.vue'
+import { useLive, useOnVisible, markRead, pageVisible, mergeMessages, lastMessageId, nearBottom } from '@/composables/useLiveChat'
 import { mentorApi } from '@/api'
 import { useToast } from '@/composables/useToast'
 
@@ -162,6 +181,7 @@ const sending = ref(false)
 const scroller = ref(null)
 
 const activeId = computed(() => route.params.id || '')
+const firstName = computed(() => chat.value?.mentee.name.split(' ')[0] || '')
 const filtered = computed(() => {
   const s = q.value.trim().toLowerCase()
   return (convos.value || []).filter((c) => !s || c.mentee.name.toLowerCase().includes(s))
@@ -185,13 +205,89 @@ watch(activeId, (id) => { if (id) loadChat(id) })
 async function loadChat(id) {
   chat.value = null
   text.value = ''
+  unseen.length = 0
   try {
-    chat.value = await mentorApi.getConversation(id)
+    chat.value = await mentorApi.getConversation(id) // marks it read; the badge count is pushed back
     scrollDown(false)
+    const c = convos.value?.find((x) => String(x.mentee.id) === String(id))
+    if (c) c.unread = 0
   } catch (e) {
     toast.error(e.message)
     router.replace('/mentor/messages')
   }
+}
+
+// ---------------- live updates (pushed by the server, nothing is polled)
+const convOf = (studentId) => convos.value?.find((x) => x.mentee.studentId === studentId)
+const isOpen = (studentId) => chat.value?.mentee.studentId === studentId
+const unseen = [] // student messages that arrived in the open chat while the tab was hidden
+
+// A message was posted in one of the chats (also the mentor's own, from another tab).
+// Returns true when it is on screen, which marks it read (blue ticks for the student).
+useLive('message:new', ({ studentId, message }) => {
+  const conv = convOf(studentId)
+  if (!conv) { reloadList(); return false } // a chat this page does not list yet
+  conv.lastMessage = message
+  const incoming = message.from === 'student'
+  if (!isOpen(studentId)) {
+    if (incoming) conv.unread += 1
+    return false
+  }
+  const stick = nearBottom(scroller.value)
+  mergeMessages(chat.value.messages, [message])
+  if (stick) scrollDown()
+  if (incoming && !pageVisible()) unseen.push(message.id)
+  return incoming && pageVisible()
+})
+
+// Ticks on the mentor's own messages: delivered (two grey) or read (two blue)
+useLive('message:status', ({ studentId, receipts }) => {
+  if (isOpen(studentId)) mergeMessages(chat.value.messages, [], receipts)
+  const last = convOf(studentId)?.lastMessage
+  if (last && receipts[String(last.id)]) last.status = receipts[String(last.id)]
+})
+
+// Meetings, notes or the mentorship changed (e.g. a new meeting request, or the student ended it)
+useLive('chat:state', ({ studentId }) => {
+  if (isOpen(studentId)) syncChat()
+  else reloadList()
+})
+
+// Reconnected after being offline: catch up once
+useLive('resync', () => { reloadList(); syncChat() })
+
+// Back to the tab: messages that arrived while it was hidden are read now
+useOnVisible(() => {
+  if (!unseen.length) return
+  markRead(unseen.splice(0))
+  const conv = chat.value && convOf(chat.value.mentee.studentId)
+  if (conv) conv.unread = 0
+})
+
+// Fetch what changed in the open chat since the last message shown (one request, only when needed)
+async function syncChat() {
+  const c = chat.value
+  if (!c) return
+  try {
+    const res = await mentorApi.getConversationUpdates(c.mentee.id, lastMessageId(c.messages), pageVisible())
+    if (chat.value !== c) return // another chat was opened meanwhile
+    const stick = nearBottom(scroller.value)
+    const before = c.messages.length
+    mergeMessages(c.messages, res.messages, res.receipts)
+    c.mentee = res.mentee
+    const conv = convOf(c.mentee.studentId)
+    if (conv) { conv.mentee = res.mentee; conv.lastMessage = c.messages.at(-1) || conv.lastMessage; if (pageVisible()) conv.unread = 0 }
+    if (c.messages.length > before && stick) scrollDown()
+  } catch { /* the next event or reconnect catches up */ }
+}
+
+// The conversation list: previews, unread counts, new mentees and ended mentorships
+async function reloadList() {
+  try {
+    const list = await mentorApi.getConversations()
+    if (pageVisible()) list.forEach((x) => { if (String(x.mentee.id) === activeId.value) x.unread = 0 })
+    convos.value = list
+  } catch { /* keep the current list */ }
 }
 
 function scrollDown(smooth = true) {
@@ -259,6 +355,7 @@ async function answer(mr, status) {
     toast.success(status === 'accepted' ? 'Meeting booked' : 'Meeting request declined')
   } catch (e) {
     toast.error(e.message)
+    if (e.status === 409) refreshAfterEnd(chat.value.mentee.id)
   } finally {
     meetBusy.value = false
   }
@@ -277,14 +374,23 @@ async function send() {
   try {
     const msg = await mentorApi.sendMessage(id, t)
     text.value = ''
-    chat.value.messages.push(msg)
+    mergeMessages(chat.value.messages, [msg]) // the live event may have added it already
     updatePreview(id, msg)
     scrollDown()
   } catch (e) {
     toast.error(e.message)
+    if (e.status === 409) refreshAfterEnd(id) // ended meanwhile (e.g. by the student)
   } finally {
     sending.value = false
   }
+}
+
+// The mentorship was ended elsewhere: reload this chat and the list so both show it as ended.
+async function refreshAfterEnd(id) {
+  try {
+    convos.value = await mentorApi.getConversations()
+    if (String(activeId.value) === String(id)) chat.value = await mentorApi.getConversation(id)
+  } catch { /* keep the current view */ }
 }
 </script>
 
@@ -294,6 +400,13 @@ async function send() {
 .convo { display: flex; gap: 12px; align-items: center; padding: 10px; border-radius: 10px; color: inherit; text-decoration: none; border: 1px solid transparent; transition: all 0.2s var(--ease); }
 .convo:hover { background: var(--surface-2); }
 .convo.active { background: var(--primary-50); border-color: var(--primary-100); }
+.convo.ended:not(.active) { opacity: 0.75; }
+.preview-ticks { margin: 0 3px 0 0; vertical-align: -3px; }
+.preview-ticks:not(.read) { color: var(--muted); }
+.unread { min-width: 20px; height: 20px; padding: 0 6px; border-radius: 10px; background: var(--primary); color: #fff; font-size: 11px; font-weight: 700; display: grid; place-items: center; flex-shrink: 0; }
+.badge.mini { font-size: 10px; padding: 1px 6px; vertical-align: 1px; }
+.ended-note { display: flex; align-items: flex-start; gap: 10px; }
+.ended-note > svg { width: 18px; height: 18px; flex-shrink: 0; margin-top: 2px; color: var(--muted); }
 .min0 { min-width: 0; }
 .nowrap { white-space: nowrap; }
 .center { text-align: center; }
@@ -319,9 +432,9 @@ async function send() {
 .msg { display: flex; gap: 8px; align-items: flex-end; max-width: 80%; }
 .msg.mentor { align-self: flex-end; }
 .bubble { padding: 10px 14px; border-radius: 16px; font-size: 13.5px; background: var(--surface-2); border-bottom-left-radius: 4px; }
-.bubble span { display: block; font-size: 10.5px; color: var(--muted); margin-top: 4px; }
+.bubble > span { display: block; font-size: 10.5px; color: var(--muted); margin-top: 4px; }
 .mentor .bubble { background: var(--primary-600); color: #fff; border-radius: 16px 16px 4px 16px; }
-.mentor .bubble span { color: rgba(255, 255, 255, 0.82); text-align: right; }
+.mentor .bubble > span { color: rgba(255, 255, 255, 0.82); text-align: right; }
 .typing { display: flex; gap: 4px; padding: 14px; }
 .typing i { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); animation: blink 1.2s infinite; }
 .typing i:nth-child(2) { animation-delay: 0.15s; }

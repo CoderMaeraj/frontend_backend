@@ -77,6 +77,8 @@ class User(db.Model):
     created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
     user_photo = db.Column(db.String(255))  # relative path to the uploaded photo
     account_status = db.Column(db.String(20), nullable=False, default=AccountStatus.ACTIVE)
+    # meeting reminder emails (a day and an hour before); the user turns them off in Settings
+    email_reminders = db.Column(db.Boolean, nullable=False, default=True, server_default=db.true())
 
     student = db.relationship("Student", back_populates="user", uselist=False, cascade="all, delete-orphan")
     mentor = db.relationship("Mentor", back_populates="user", uselist=False, cascade="all, delete-orphan")
@@ -281,6 +283,9 @@ class MentorshipSessionHistory(db.Model):
     end_time = db.Column(db.Time, nullable=False)  # copied from MentorAvailability
     google_meet_link = db.Column(db.String(255))
     status = db.Column(db.String(20), nullable=False, default=SessionStatus.BOOKED)
+    # when the email reminders went out (naive UTC); NULL = not sent yet (see notifications.py)
+    reminder_day_sent_at = db.Column(db.DateTime)
+    reminder_hour_sent_at = db.Column(db.DateTime)
 
     mentorship = db.relationship("Mentorship", back_populates="sessions")
     student = db.relationship("Student", back_populates="sessions")
@@ -329,6 +334,9 @@ class Message(db.Model):
     sent_date = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
     is_read = db.Column(db.Boolean, nullable=False, default=False)
     sender = db.Column(db.String(10))  # "student" / "mentor"
+    # receipts (naive UTC): delivered = the recipient's app fetched it; read = they had the chat open
+    delivered_at = db.Column(db.DateTime)
+    read_at = db.Column(db.DateTime)
 
     student = db.relationship("Student", back_populates="messages")
     mentor = db.relationship("Mentor", back_populates="messages")

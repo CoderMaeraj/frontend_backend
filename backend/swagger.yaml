@@ -19,7 +19,8 @@ info:
     | 401 | Missing, invalid or expired token; account deleted or suspended |
     | 403 | Wrong role · profile below the completion threshold · mentor not approved |
     | 404 | Unknown id, or a resource that belongs to someone else |
-    | 409 | Invalid state change (already decided, duplicate request, capacity full, …) |
+    | 409 | Invalid state change (already decided, duplicate request, capacity full, mentorship has ended, …) |
+    | 413 | Request body larger than 5 MB |
 
     **Access gates**
 
@@ -30,9 +31,23 @@ info:
     - *Approval gate* (mentors): new mentors are `pending`. Pending and rejected mentors can use
       only profile and availability; every other mentor endpoint returns 403.
     - Only approved mentors with an active account and a complete profile are visible to students.
+    - *Ended mentorships are read-only*: their chat can still be read, but sending messages,
+      requesting or answering meetings, setting links, ticking action items and completing
+      sessions answer `409 "This mentorship has ended. …"`.
+
+    **Live chat** is pushed over Socket.IO, so the frontend does not poll. OpenAPI cannot describe
+    Socket.IO, so it is summarised here (details in API.md and `realtime.py`). Connect to the
+    backend origin (path `/socket.io`, WebSocket) with `auth: { token: <JWT> }` (students and
+    mentors only). Server → browser events: `message:new` `{ studentId, mentorId, message }`,
+    `message:status` `{ studentId, mentorId, receipts }`, `chat:state` `{ studentId, mentorId }`
+    and `unread` `{ unread }`. Browser → server: `seen` `{ ids, read }`.
+    The `.../updates` endpoints below are called once after a `chat:state` event or a reconnect.
+    Each message has a receipt `status`: `sent` (✓), `delivered` (✓✓, the recipient's app
+    received it) or `read` (blue ✓✓).
 
     **Time**: all display strings are in IST (UTC+05:30). Display dates look like `28 Oct 2026`;
-    ISO timestamps (`...At` fields) are UTC with a `Z` suffix.
+    `sentAt` and other `...At` audit timestamps are UTC with a `Z` suffix; meeting times
+    (`startsAt`, `endsAt`, `joinFrom`) carry the `+05:30` offset.
 servers:
   - url: http://localhost:5000
     description: Local development server
@@ -230,8 +245,11 @@ paths:
   /api/account:
     patch:
       tags: [Account]
-      summary: Update name and/or email
-      description: 'Roles: student, mentor. No profile gate. Only the keys sent are changed.'
+      summary: Update name and/or email-reminder preference
+      description: |
+        Roles: student, mentor. No profile gate. Only the keys sent are changed.
+        The email address cannot be changed: sending a different `email` gives 400
+        (sending the current one is accepted and ignored).
       requestBody:
         required: true
         content:
@@ -243,10 +261,13 @@ paths:
                   type: string
                   minLength: 1
                   maxLength: 120
+                emailReminders:
+                  type: boolean
+                  description: Receive meeting reminder emails (a day and an hour before).
                 email:
                   type: string
                   format: email
-                  maxLength: 255
+                  description: Must equal the current email, otherwise 400.
       responses:
         '200':
           description: Updated user
@@ -263,12 +284,6 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
-        '409':
-          description: Email already registered
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
 
   /api/account/password:
     put:
@@ -308,6 +323,107 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+
+  /api/messages/unread:
+    get:
+      tags: [Account]
+      summary: Unread chat messages across all chats
+      description: |
+        Roles: student, mentor. No profile gate. (The app gets this count pushed as the
+        Socket.IO `unread` event instead.) Also marks this user's incoming messages as **delivered**, so senders see two ticks.
+      responses:
+        '200':
+          description: Unread count
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  unread:
+                    type: integer
+                    minimum: 0
+              example:
+                unread: 3
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /api/account/photo:
+    post:
+      tags: [Account]
+      summary: Upload or replace the profile photo
+      description: |
+        Any role (admin included). No profile gate. The image type is checked from the file
+        content (PNG, JPG, GIF or WebP) and must be at most `MAX_PHOTO_BYTES` (2 MB).
+        The previous uploaded photo is deleted.
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [photo]
+              properties:
+                photo:
+                  type: string
+                  format: binary
+      responses:
+        '200':
+          description: Updated user; `avatar` is `uploads/avatars/<file>`
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  user:
+                    $ref: '#/components/schemas/User'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '413':
+          $ref: '#/components/responses/TooLarge'
+    delete:
+      tags: [Account]
+      summary: Remove the profile photo
+      description: Any role (admin included). No profile gate.
+      responses:
+        '200':
+          description: Updated user with `avatar` null
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  user:
+                    $ref: '#/components/schemas/User'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/uploads/avatars/{file}:
+    get:
+      tags: [Account]
+      summary: Serve an uploaded profile photo
+      description: Public (no login) so `<img>` tags can load it; file names are random. Cached for 1 day.
+      security: []
+      parameters:
+        - name: file
+          in: path
+          required: true
+          schema:
+            type: string
+          example: 7_ab12cd34ef56ab78.png
+      responses:
+        '200':
+          description: The image
+          content:
+            image/*:
+              schema:
+                type: string
+                format: binary
+        '404':
+          description: No such file
 
   # ------------------------------------------------------------------ student
   /api/student/profile:
@@ -549,30 +665,48 @@ paths:
   /api/student/mentorship:
     get:
       tags: [Student]
-      summary: Current active mentorship
+      summary: Open a mentorship chat
       description: |
-        Role: student (profile gate applies). Returns the most recent active mentorship or
-        `null`. Opening it marks the mentor's messages as read.
+        Role: student (profile gate applies). Without `id`: the **active** mentorship, otherwise
+        the most recently **ended** one (read-only, `canMessage: false`), or `null` when the
+        student has never had a mentor. With `id`: that mentorship of this student.
+
+        Marks all of the student's incoming messages **delivered** and, unless `read=0`, this
+        chat's mentor messages **read**. The home page calls it with `read=0`.
+      parameters:
+        - $ref: '#/components/parameters/ChatId'
+        - name: read
+          in: query
+          required: false
+          description: '`0` = only mark messages delivered, not read.'
+          schema:
+            type: string
+            enum: ['0', '1']
       responses:
         '200':
-          description: Active mentorship, or null when there is none
+          description: The mentorship, or null when there is none
           content:
             application/json:
               schema:
                 allOf:
                   - $ref: '#/components/schemas/StudentMentorship'
                 nullable: true
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
     patch:
       tags: [Student]
-      summary: Tick action items and/or mark the last session completed
+      summary: Tick action items and/or mark a session completed
       description: |
         Role: student (profile gate applies). At least one of `actionItems` or `completed`
-        must be sent. `completed: true` marks the latest booked session dated today or earlier
-        as completed.
+        must be sent. `completed: true` marks a booked session as completed once its end time
+        has passed: the one in `sessionId`, otherwise the latest one that has ended
+        (see `canMarkComplete`). Ended mentorships answer 409.
       requestBody:
         required: true
         content:
@@ -580,6 +714,9 @@ paths:
             schema:
               type: object
               properties:
+                mentorshipId:
+                  type: integer
+                  description: Defaults to the active mentorship.
                 actionItems:
                   type: array
                   items:
@@ -593,6 +730,9 @@ paths:
                 completed:
                   type: boolean
                   enum: [true]
+                sessionId:
+                  type: integer
+                  description: The booked session to complete (with `completed`).
       responses:
         '200':
           description: Updated mentorship
@@ -607,32 +747,77 @@ paths:
         '403':
           $ref: '#/components/responses/Forbidden'
         '404':
-          description: No active mentorship, or action item not found
+          description: No active mentorship, or action item / session not found
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
         '409':
-          description: No booked session that has already taken place
+          description: |
+            Session already completed, not booked, or not ended yet; no booked session has
+            ended; or the mentorship has ended
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
 
+  /api/student/mentorship/updates:
+    get:
+      tags: [Student]
+      summary: Catch up an open chat (new messages, receipts and state)
+      description: |
+        Role: student (profile gate applies). Called after a `chat:state` event or a reconnect.
+        Picks the mentorship like `GET /api/student/mentorship`. Marks incoming messages
+        delivered; with `read=1` (the chat is on screen) also read.
+      parameters:
+        - $ref: '#/components/parameters/ChatId'
+        - $ref: '#/components/parameters/After'
+        - $ref: '#/components/parameters/ReadFlag'
+      responses:
+        '200':
+          description: Updates, or null when the student has no mentorship
+          content:
+            application/json:
+              schema:
+                nullable: true
+                allOf:
+                  - $ref: '#/components/schemas/ChatUpdates'
+                  - type: object
+                    properties:
+                      state:
+                        allOf:
+                          - $ref: '#/components/schemas/StudentMentorship'
+                        description: The mentorship object without `messages`.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
   /api/student/mentorship/messages:
     post:
       tags: [Student]
-      summary: Send a message to the current mentor
-      description: 'Role: student (profile gate applies). Requires an active mentorship.'
+      summary: Send a message to a mentor
+      description: |
+        Role: student (profile gate applies). Without `mentorshipId` the message goes to the
+        active mentorship. Ended mentorships answer 409.
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/SendMessageBody'
+              allOf:
+                - $ref: '#/components/schemas/SendMessageBody'
+                - type: object
+                  properties:
+                    mentorshipId:
+                      type: integer
       responses:
         '201':
-          description: Message sent
+          description: Message sent (`status` is `sent`)
           content:
             application/json:
               schema:
@@ -643,12 +828,132 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
         '409':
-          description: No active mentorship yet
+          description: No active mentorship yet, or the mentorship has ended
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+
+  /api/student/mentorship/meetings:
+    post:
+      tags: [Student]
+      summary: Request a meeting with the mentor
+      description: |
+        Role: student (profile gate applies). `slot` must be one of the mentorship's `slots`.
+        Creates a `requested` meeting and posts a chat message. 409 while another request is
+        pending or a booked meeting has not ended (`hasUpcomingMeeting`), when the slot is
+        taken, or when the mentorship has ended.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [slot]
+              properties:
+                slot:
+                  type: string
+                  example: Wed, 9 Dec 2026 · 9:00 AM – 9:30 AM
+                mentorshipId:
+                  type: integer
+      responses:
+        '201':
+          description: Updated mentorship
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StudentMentorship'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /api/student/mentorship/meetings/{meetingId}/cancel:
+    patch:
+      tags: [Student]
+      summary: Withdraw a pending meeting request
+      description: |
+        Role: student (profile gate applies). The request becomes `cancelled` and a chat
+        message is posted. 409 if it is not pending or the mentorship has ended.
+      parameters:
+        - $ref: '#/components/parameters/MeetingId'
+      responses:
+        '200':
+          description: Updated mentorship
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StudentMentorship'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /api/student/my-mentors:
+    get:
+      tags: [Student]
+      summary: Current and past mentors
+      description: 'Role: student (profile gate applies). Newest first.'
+      responses:
+        '200':
+          description: Mentorships split into active and past (ended or completed)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MyMentors'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /api/student/mentorships/{mentorshipId}/end:
+    post:
+      tags: [Student]
+      summary: End a mentorship
+      description: |
+        Role: student (profile gate applies). The mentorship becomes `ended` (end date today,
+        `endedBy: student`), its upcoming booked meetings and pending meeting requests are
+        cancelled, and a closing message is posted. The chat stays readable; the mentor's
+        capacity is freed. 409 if it is not active.
+      parameters:
+        - $ref: '#/components/parameters/MentorshipId'
+      requestBody:
+        required: true
+        description: A JSON object; send `{}` when there is no reason.
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EndMentorshipBody'
+      responses:
+        '200':
+          description: The student's mentorships after the change
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MyMentors'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
 
   # ------------------------------------------------------------------ mentor
   /api/mentor/profile:
@@ -756,8 +1061,10 @@ paths:
       description: |
         Role: mentor (any approval status; profile gate applies). Only the keys sent are
         changed. Ranges matching an existing (day, start, end) are kept so bookings that point
-        at them survive; removed ranges are deleted. Ranges within a day must not overlap and an
-        enabled day needs at least one range.
+        at them survive; removed ranges are deleted (bookings that pointed at them keep their
+        times). Ranges within a day must not overlap and an enabled day needs at least one range.
+        The Availability page works in 30-minute slots (a new day starts with 09:00–09:30), so a
+        day can hold up to 48 ranges.
       requestBody:
         required: true
         content:
@@ -790,7 +1097,7 @@ paths:
                         default: false
                       ranges:
                         type: array
-                        maxItems: 10
+                        maxItems: 48
                         items:
                           type: object
                           required: [start, end]
@@ -931,6 +1238,49 @@ paths:
         '403':
           $ref: '#/components/responses/Forbidden'
 
+  /api/mentor/mentees/{mentorshipId}/end:
+    post:
+      tags: [Mentor]
+      summary: End mentoring a mentee
+      description: |
+        Approved mentor only. The mentorship becomes `ended` (end date today, `endedBy: mentor`),
+        its upcoming booked meetings and pending meeting requests are cancelled, and a closing
+        message is posted. The chat stays readable for both sides and the seat is freed.
+        409 if it is not active.
+      parameters:
+        - $ref: '#/components/parameters/MentorshipId'
+      requestBody:
+        required: true
+        description: A JSON object; send `{}` when there is no reason.
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EndMentorshipBody'
+      responses:
+        '200':
+          description: Remaining active mentees and capacity
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  list:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Mentee'
+                  capacity:
+                    type: integer
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
   /api/mentor/dashboard:
     get:
       tags: [Mentor]
@@ -991,8 +1341,11 @@ paths:
   /api/mentor/conversations:
     get:
       tags: [Mentor]
-      summary: Conversation list for active mentees
-      description: 'Approved mentor only.'
+      summary: Conversation list (active mentees first, then ended ones)
+      description: |
+        Approved mentor only. One entry per student. Chats of ended mentorships stay in the list
+        with `mentee.status: ended` and `mentee.canMessage: false`. Marks the mentor's
+        incoming messages **delivered**.
       responses:
         '200':
           description: Conversations
@@ -1021,7 +1374,9 @@ paths:
     get:
       tags: [Mentor]
       summary: Conversation with one mentee
-      description: "Approved mentor only. Marks the student's messages as read."
+      description: |
+        Approved mentor only. Marks the student's messages as **read**. Works for ended
+        mentorships too (read-only).
       parameters:
         - $ref: '#/components/parameters/MenteeId'
       responses:
@@ -1045,11 +1400,44 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
 
+  /api/mentor/conversations/{menteeId}/updates:
+    get:
+      tags: [Mentor]
+      summary: Catch up an open chat (new messages, receipts and mentee state)
+      description: |
+        Approved mentor only. Called after a `chat:state` event or a reconnect. Marks the student's
+        messages delivered; with `read=1` (the chat is on screen) also read.
+        Works for ended mentorships too.
+      parameters:
+        - $ref: '#/components/parameters/MenteeId'
+        - $ref: '#/components/parameters/After'
+        - $ref: '#/components/parameters/ReadFlag'
+      responses:
+        '200':
+          description: Updates
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ChatUpdates'
+                  - type: object
+                    properties:
+                      mentee:
+                        $ref: '#/components/schemas/Mentee'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
   /api/mentor/conversations/{menteeId}/messages:
     post:
       tags: [Mentor]
       summary: Send a message to a mentee
-      description: 'Approved mentor only.'
+      description: 'Approved mentor only. Ended mentorships answer 409.'
       parameters:
         - $ref: '#/components/parameters/MenteeId'
       requestBody:
@@ -1060,7 +1448,7 @@ paths:
               $ref: '#/components/schemas/SendMessageBody'
       responses:
         '201':
-          description: Message sent
+          description: Message sent (`status` is `sent`)
           content:
             application/json:
               schema:
@@ -1073,6 +1461,12 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          description: The mentorship has ended
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
 
   /api/mentor/sessions:
     get:
@@ -1178,6 +1572,149 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+
+  /api/mentor/sessions/{sessionId}:
+    put:
+      tags: [Mentor]
+      summary: Save notes and add action items for a meeting
+      description: |
+        Approved mentor only. For a booked or completed meeting of an **active** mentee that has
+        already taken place (dated today or earlier). Replaces the session notes, adds the new
+        action items (existing ones are kept; at most 20 per session) and marks the session
+        completed. Unknown sessions, other mentors' sessions and ended mentorships answer 404.
+      parameters:
+        - name: sessionId
+          in: path
+          required: true
+          schema:
+            type: integer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [summary]
+              properties:
+                title:
+                  type: string
+                  maxLength: 150
+                  nullable: true
+                summary:
+                  type: string
+                  maxLength: 500
+                actionItems:
+                  type: array
+                  maxItems: 20
+                  items:
+                    $ref: '#/components/schemas/ActionItemInput'
+      responses:
+        '200':
+          description: Updated session
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MentorSession'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/mentor/meetings/{meetingId}:
+    patch:
+      tags: [Mentor]
+      summary: Accept or decline a mentee's meeting request
+      description: |
+        Approved mentor only. Accepting books the meeting (with an optional join link);
+        declining can carry a reason. Both answers are posted in the chat. 409 if the request
+        was already answered, has expired, the slot is already taken, or the mentorship has
+        ended.
+      parameters:
+        - $ref: '#/components/parameters/MeetingId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status:
+                  type: string
+                  enum: [accepted, declined]
+                link:
+                  type: string
+                  maxLength: 255
+                  nullable: true
+                  description: http(s) join link, used when accepting.
+                  example: https://meet.google.com/abc-defg-hij
+                reason:
+                  type: string
+                  maxLength: 200
+                  nullable: true
+                  description: Shown to the student when declining.
+      responses:
+        '200':
+          description: The updated conversation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Conversation'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /api/mentor/meetings/{meetingId}/link:
+    put:
+      tags: [Mentor]
+      summary: Add, change or remove a booked meeting's join link
+      description: |
+        Approved mentor only. The student is told in the chat when the link changes.
+        409 if the meeting is not booked, has already ended, or the mentorship has ended.
+      parameters:
+        - $ref: '#/components/parameters/MeetingId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [link]
+              properties:
+                link:
+                  type: string
+                  maxLength: 255
+                  nullable: true
+                  description: http(s) URL, or null to remove the link.
+                  example: https://meet.google.com/abc-defg-hij
+      responses:
+        '200':
+          description: The updated conversation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Conversation'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
 
   # ------------------------------------------------------------------ admin
   /api/admin/mentor-applications:
@@ -1585,9 +2122,47 @@ components:
       name: menteeId
       in: path
       required: true
-      description: Mentorship id of an active mentee (the `id` field of a Mentee).
+      description: Mentorship id of the mentee (the `id` field of a Mentee); ended ones can be read.
       schema:
         type: integer
+    MentorshipId:
+      name: mentorshipId
+      in: path
+      required: true
+      description: Mentorship id.
+      schema:
+        type: integer
+    MeetingId:
+      name: meetingId
+      in: path
+      required: true
+      description: Meeting id (the `id` of a Meeting).
+      schema:
+        type: integer
+    ChatId:
+      name: id
+      in: query
+      required: false
+      description: |
+        Mentorship to open. Without it: the active mentorship, else the most recently ended one.
+      schema:
+        type: integer
+    After:
+      name: after
+      in: query
+      required: false
+      description: Id of the last message already shown; only newer messages are returned (default 0).
+      schema:
+        type: integer
+        minimum: 0
+    ReadFlag:
+      name: read
+      in: query
+      required: false
+      description: '`1` = the chat is on screen, so mark incoming messages read (otherwise only delivered).'
+      schema:
+        type: string
+        enum: ['0', '1']
 
   responses:
     BadRequest:
@@ -1619,11 +2194,21 @@ components:
           schema:
             $ref: '#/components/schemas/Error'
     Conflict:
-      description: Invalid state change
+      description: Invalid state change (for example the mentorship has ended)
       content:
         application/json:
           schema:
             $ref: '#/components/schemas/Error'
+          example:
+            message: This mentorship has ended. You can read the chat, but messaging and meetings are closed.
+    TooLarge:
+      description: Request body larger than 5 MB
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            message: The uploaded file is too large
 
   schemas:
     ConcernStatus:
@@ -1941,6 +2526,9 @@ components:
         accountStatus:
           type: string
           enum: [active, suspended]
+        emailReminders:
+          type: boolean
+          description: Whether meeting reminder emails are sent to this user.
         createdAt:
           type: string
           format: date-time
@@ -2170,6 +2758,9 @@ components:
         linkedin:
           type: string
           nullable: true
+        isMyMentor:
+          type: boolean
+          description: The student already has an active mentorship with this mentor.
 
     MentorDetail:
       allOf:
@@ -2312,6 +2903,171 @@ components:
         sentAt:
           type: string
           format: date-time
+        status:
+          $ref: '#/components/schemas/MessageStatus'
+      example:
+        id: 42
+        from: student
+        text: Hi!
+        time: 4:05 PM
+        sentAt: '2026-12-08T10:35:00Z'
+        status: read
+
+    MessageStatus:
+      type: string
+      enum: [sent, delivered, read]
+      description: |
+        Receipt shown to the sender: `sent` (✓ saved), `delivered` (✓✓ the recipient's app
+        fetched it), `read` (blue ✓✓ the recipient had the chat open).
+
+    ChatUpdates:
+      type: object
+      properties:
+        messages:
+          type: array
+          description: Messages newer than `after`, oldest first.
+          items:
+            $ref: '#/components/schemas/ChatMessage'
+        receipts:
+          type: object
+          description: Current status of every message the caller sent in this chat, keyed by message id.
+          additionalProperties:
+            $ref: '#/components/schemas/MessageStatus'
+          example:
+            '41': read
+            '43': delivered
+
+    Conversation:
+      type: object
+      properties:
+        mentee:
+          $ref: '#/components/schemas/Mentee'
+        messages:
+          type: array
+          items:
+            $ref: '#/components/schemas/ChatMessage'
+
+    Meeting:
+      type: object
+      description: A meeting request or booked meeting.
+      properties:
+        id:
+          type: integer
+        slot:
+          type: string
+          example: Wed, 9 Dec 2026 · 9:00 AM – 9:30 AM
+        date:
+          type: string
+          example: Wed, 9 Dec 2026
+        time:
+          type: string
+          example: 9:00 AM – 9:30 AM (IST)
+        status:
+          type: string
+          enum: [requested, booked, declined, cancelled, completed]
+        link:
+          type: string
+          nullable: true
+          example: https://meet.google.com/abc-defg-hij
+
+    JoinTimes:
+      type: object
+      description: The Join button is open from `joinFrom` (10 minutes before the start) until `endsAt`.
+      properties:
+        startsAt:
+          type: string
+          format: date-time
+          nullable: true
+          example: '2026-12-09T09:00:00+05:30'
+        endsAt:
+          type: string
+          format: date-time
+          nullable: true
+          example: '2026-12-09T09:30:00+05:30'
+        joinFrom:
+          type: string
+          format: date-time
+          nullable: true
+          example: '2026-12-09T08:50:00+05:30'
+
+    UpcomingMeeting:
+      allOf:
+        - $ref: '#/components/schemas/Meeting'
+        - $ref: '#/components/schemas/JoinTimes'
+
+    MentorshipEnd:
+      type: object
+      properties:
+        endDate:
+          type: string
+          nullable: true
+          example: 8 Dec 2026
+        endedBy:
+          type: string
+          enum: [student, mentor]
+          nullable: true
+        endReason:
+          type: string
+          nullable: true
+
+    EndMentorshipBody:
+      type: object
+      properties:
+        reason:
+          type: string
+          maxLength: 300
+          nullable: true
+
+    ActionItemInput:
+      type: object
+      properties:
+        text:
+          type: string
+          maxLength: 300
+          description: Empty items are skipped.
+        done:
+          type: boolean
+          default: false
+
+    MyMentor:
+      allOf:
+        - $ref: '#/components/schemas/MentorshipEnd'
+        - type: object
+          properties:
+            mentorshipId:
+              type: integer
+            status:
+              type: string
+              enum: [active, ended, completed]
+            mentor:
+              $ref: '#/components/schemas/MentorCard'
+            goal:
+              type: string
+              nullable: true
+            startDate:
+              type: string
+              example: 1 Nov 2026
+            sessionsCompleted:
+              type: integer
+            nextMeeting:
+              allOf:
+                - $ref: '#/components/schemas/UpcomingMeeting'
+              nullable: true
+            pendingMeetingRequests:
+              type: integer
+
+    MyMentors:
+      type: object
+      properties:
+        active:
+          type: array
+          items:
+            $ref: '#/components/schemas/MyMentor'
+        past:
+          type: array
+          description: Ended or completed mentorships.
+          items:
+            $ref: '#/components/schemas/MyMentor'
 
     SendMessageBody:
       type: object
@@ -2333,59 +3089,108 @@ components:
           type: boolean
 
     StudentMentorship:
-      type: object
-      properties:
-        id:
-          type: integer
-        status:
-          type: string
-          example: active
-        startDate:
-          type: string
-          format: date
-        goal:
-          type: string
-          nullable: true
-        mentor:
-          $ref: '#/components/schemas/MentorCard'
-        session:
-          type: object
-          description: Next booked session, otherwise the most recent one (all fields null if none).
+      description: |
+        A student's mentorship chat. When the mentorship has ended, `canMessage` is false and
+        `meetingRequests` and `slots` are empty.
+      allOf:
+        - $ref: '#/components/schemas/MentorshipEnd'
+        - type: object
           properties:
             id:
               type: integer
-              nullable: true
-            date:
-              type: string
-              nullable: true
-              example: Wed, 4 Nov 2026
-            time:
-              type: string
-              nullable: true
-              example: 4:00 PM – 4:30 PM (IST)
-            link:
-              type: string
-              nullable: true
-              description: Google Meet link.
+              description: Mentorship id.
             status:
               type: string
+              enum: [active, ended, completed]
+            canMessage:
+              type: boolean
+              description: False for ended mentorships (the chat is read-only).
+            startDate:
+              type: string
+              format: date
+            conversations:
+              type: array
+              description: Every chat the student has (one per mentor, ended ones included).
+              items:
+                type: object
+                properties:
+                  mentorshipId:
+                    type: integer
+                  status:
+                    type: string
+                    enum: [active, ended, completed]
+                  mentorName:
+                    type: string
+                  avatar:
+                    type: string
+                    nullable: true
+                  unread:
+                    type: integer
+            goal:
+              type: string
               nullable: true
-              enum: [booked, completed, cancelled, null]
-        messages:
-          type: array
-          items:
-            $ref: '#/components/schemas/ChatMessage'
-        notes:
-          type: string
-          nullable: true
-          description: Latest session summary.
-        actionItems:
-          type: array
-          items:
-            $ref: '#/components/schemas/ActionItem'
-        completed:
-          type: boolean
-          description: Whether the displayed session is completed.
+            mentor:
+              $ref: '#/components/schemas/MentorCard'
+            session:
+              description: |
+                Next booked session, otherwise the latest booked/completed one (all fields null
+                if none).
+              allOf:
+                - $ref: '#/components/schemas/JoinTimes'
+                - type: object
+                  properties:
+                    id:
+                      type: integer
+                      nullable: true
+                    date:
+                      type: string
+                      nullable: true
+                      example: Wed, 4 Nov 2026
+                    time:
+                      type: string
+                      nullable: true
+                      example: 4:00 PM – 4:30 PM (IST)
+                    link:
+                      type: string
+                      nullable: true
+                      description: Meeting join link.
+                    status:
+                      type: string
+                      nullable: true
+                      enum: [booked, completed, null]
+            messages:
+              type: array
+              description: Whole chat, oldest first (left out of the `state` in updates).
+              items:
+                $ref: '#/components/schemas/ChatMessage'
+            notes:
+              type: string
+              nullable: true
+              description: Latest session summary.
+            actionItems:
+              type: array
+              items:
+                $ref: '#/components/schemas/ActionItem'
+            completed:
+              type: boolean
+              description: Whether the displayed session is completed.
+            canMarkComplete:
+              type: boolean
+              description: The displayed session is booked and its end time has passed.
+            meetingRequests:
+              type: array
+              description: Pending requests and the mentor's recent declines.
+              items:
+                $ref: '#/components/schemas/Meeting'
+            slots:
+              type: array
+              description: Open slots the student can request (`POST .../meetings`).
+              items:
+                type: string
+                example: Wed, 9 Dec 2026 · 9:00 AM – 9:30 AM
+            hasUpcomingMeeting:
+              type: boolean
+              description: A booked meeting has not ended yet, which blocks new requests.
 
     MentorProfile:
       type: object
@@ -2482,42 +3287,63 @@ components:
                       example: '17:00'
 
     Mentee:
-      type: object
-      properties:
-        id:
-          type: integer
-          description: Mentorship id (used as `menteeId`).
-        studentId:
-          type: integer
-        name:
-          type: string
-        avatar:
-          type: string
-          nullable: true
-        course:
-          type: string
-          nullable: true
-        institute:
-          type: string
-          nullable: true
-        goal:
-          type: string
-          nullable: true
-        nextSession:
-          type: string
-          nullable: true
-          example: Wed, 4 Nov 2026 · 4:00 PM
-        lastNote:
-          type: string
-          nullable: true
-        progress:
-          type: integer
-          minimum: 0
-          maximum: 100
-          description: Percentage of action items completed.
-        startDate:
-          type: string
-          format: date
+      description: |
+        A mentee as shown to the mentor. When the mentorship has ended, `canMessage` is false,
+        `meetingRequests` is empty and `nextMeeting` is null.
+      allOf:
+        - $ref: '#/components/schemas/MentorshipEnd'
+        - type: object
+          properties:
+            id:
+              type: integer
+              description: Mentorship id (used as `menteeId`).
+            status:
+              type: string
+              enum: [active, ended, completed]
+            canMessage:
+              type: boolean
+            studentId:
+              type: integer
+            name:
+              type: string
+            avatar:
+              type: string
+              nullable: true
+            course:
+              type: string
+              nullable: true
+            institute:
+              type: string
+              nullable: true
+              description: Always null (not collected).
+            goal:
+              type: string
+              nullable: true
+            nextSession:
+              type: string
+              nullable: true
+              example: Wed, 4 Nov 2026 · 4:00 PM
+            lastNote:
+              type: string
+              nullable: true
+            progress:
+              type: integer
+              minimum: 0
+              maximum: 100
+              description: Percentage of action items completed.
+            startDate:
+              type: string
+              format: date
+            meetingRequests:
+              type: array
+              description: Meeting requests waiting for this mentor.
+              items:
+                $ref: '#/components/schemas/Meeting'
+            nextMeeting:
+              allOf:
+                - $ref: '#/components/schemas/UpcomingMeeting'
+              nullable: true
+              description: Next booked meeting that has not ended.
 
     MentorSession:
       type: object
@@ -2533,9 +3359,16 @@ components:
         date:
           type: string
           example: 16 Oct 2026
+        isoDate:
+          type: string
+          format: date
+          example: '2026-10-16'
         time:
           type: string
           example: 4:00 PM – 4:30 PM
+        upcoming:
+          type: boolean
+          description: Dated after today; notes and action items can be added once it has taken place.
         title:
           type: string
           nullable: true
@@ -2548,7 +3381,13 @@ components:
         actionItems:
           type: array
           items:
-            $ref: '#/components/schemas/ActionItem'
+            allOf:
+              - $ref: '#/components/schemas/ActionItem'
+              - type: object
+                properties:
+                  status:
+                    type: string
+                    enum: [Pending, In Progress, Completed]
 
     MentorApplication:
       type: object
